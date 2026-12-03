@@ -80,9 +80,10 @@ class NCMParser(BaseParser):
         # 让框架跟随 302 后再走通用解析
         return await self.parse_with_redirect(short_url)
 
-    @handle("y.music.163.com", r"y\.music\.163\.com/m/song\?.*id=(?P<song_id>\d+)")
-    @handle("music.163.com", r"music\.163\.com/#/song\?.*id=(?P<song_id>\d+)")
-    @handle("music.163.com", r"music\.163\.com/song\?.*id=(?P<song_id>\d+)")
+    # 用 \b 限定参数名，避免把 userid= 误当成歌曲 id
+    @handle("y.music.163.com", r"y\.music\.163\.com/m/song\?.*?\bid=(?P<song_id>\d+)")
+    @handle("music.163.com", r"music\.163\.com/#/song\?.*?\bid=(?P<song_id>\d+)")
+    @handle("music.163.com", r"music\.163\.com/song\?.*?\bid=(?P<song_id>\d+)")
     async def _parse_song(self, searched: Match[str]):
         song_id = searched.group("song_id")
         detail_url = (
