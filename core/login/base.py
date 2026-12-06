@@ -29,7 +29,12 @@ class LoginStatus:
     def render(self) -> str:
         if not self.logged_in:
             return f"{self.display_name}：未登录{self.detail}"
-        account = self.account or "未知账号"
+        account = str(self.account or "未知账号")
+        if account.isdigit():
+            if len(account) >= 9:
+                account = f"{account[:3]}***{account[-3:]}"
+            elif len(account) >= 5:
+                account = f"{account[:2]}***{account[-2:]}"
         return f"{self.display_name}：已登录（{account}）{self.detail}"
 
 
@@ -44,8 +49,9 @@ class LoginProvider(ABC):
     aliases: ClassVar[frozenset[str]] = frozenset()
     default_action: ClassVar[str] = "状态"
 
-    def __init__(self, config: PluginConfig):
+    def __init__(self, config: PluginConfig, *, pool=None):
         self.cfg = config
+        self.pool = pool
 
     @property
     def selectors(self) -> set[str]:
@@ -60,7 +66,9 @@ class LoginProvider(ABC):
         """查询并返回统一格式的登录状态"""
 
     @abstractmethod
-    def run(self, action: str, args: list[str]) -> AsyncGenerator[LoginMessage, None]:
+    def run(
+        self, action: str, args: list[str], *, owner_id: str = ""
+    ) -> AsyncGenerator[LoginMessage, None]:
         """执行登录/刷新动作，按顺序产出文本或二维码"""
 
     @abstractmethod

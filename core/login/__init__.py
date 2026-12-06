@@ -4,6 +4,7 @@ from .base import (
     LoginQRCode,
     LoginStatus,
 )
+from . import presenter
 from .bilibili import BilibiliLoginProvider
 from .netease import NeteaseLoginProvider
 from .registry import LoginRegistry
@@ -16,4 +17,5 @@ __all__ = [
     "LoginRegistry",
     "LoginStatus",
     "NeteaseLoginProvider",
+    "presenter",
 ]

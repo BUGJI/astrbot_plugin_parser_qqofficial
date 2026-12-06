@@ -40,6 +40,7 @@ from .exception import (
 )
 from .menu import MAX_BUTTONS_PER_ROW, MenuButton, MenuPage, MenuStore, send_menu
 from .platform import CARD_MAX_IMAGES, reply_budget
+from .privacy import enabled_for_scene, redact_parse_result, safe_log
 from .qq_api import (
     QQActor,
     build_keyboard,
@@ -290,7 +291,8 @@ class MessageSender:
             return True
         except Exception as e:
             logger.error(
-                f"发送解析结果失败： error={e}, segments={self._collect_seg_meta(chain)}"
+                f"发送解析结果失败： error={safe_log(e)}, "
+                f"segments={self._collect_seg_meta(chain)}"
             )
 
             # 官方对「富媒体 + 键盘」组合支持不稳定，失败时去掉键盘重试一次。
@@ -303,7 +305,7 @@ class MessageSender:
                     await event.send(retry)
                     return True
                 except Exception as retry_err:
-                    logger.error(f"重试发送（无键盘）失败： error={retry_err}")
+                    logger.error(f"重试发送（无键盘）失败： error={safe_log(retry_err)}")
             return False
 
     async def _send_with_ctx(
@@ -395,7 +397,7 @@ class MessageSender:
         try:
             path = await self._overflow_media_path(cont)
         except Exception as e:
-            logger.warning(f"[qqofficial] 溢出媒体准备失败: {e}")
+            logger.warning(f"[qqofficial] 溢出媒体准备失败: {safe_log(e)}")
             return False
 
         kind, tid = target
@@ -406,7 +408,7 @@ class MessageSender:
             ctx.sent_media.append(cont)
             return True
         except Exception as e:
-            logger.warning(f"[qqofficial] 溢出媒体发送失败: {e}")
+            logger.warning(f"[qqofficial] 溢出媒体发送失败: {safe_log(e)}")
             ctx.overflow_left = 0
             return False
 
@@ -436,7 +438,7 @@ class MessageSender:
                 ctx.overflow_left -= 1
                 return True
         except Exception as e:
-            logger.warning(f"[qqofficial] 溢出文本发送失败: {e}")
+            logger.warning(f"[qqofficial] 溢出文本发送失败: {safe_log(e)}")
         ctx.overflow_left = 0
         return False
 
@@ -611,9 +613,9 @@ class MessageSender:
                     ctx.keyboard = None
                 self._last_ids[self._session_key(event)] = str(ret["id"])
                 return True
-            logger.warning(f"[qqofficial] 图文卡片发送失败: {ret}")
+            logger.warning(f"[qqofficial] 图文卡片发送失败: {safe_log(ret)}")
         except Exception as e:
-            logger.error(f"[qqofficial] 图文卡片发送异常: {e}")
+            logger.error(f"[qqofficial] 图文卡片发送异常: {safe_log(e)}")
 
         if took_budget:
             ctx.budget.remaining += 1
@@ -1088,6 +1090,16 @@ class MessageSender:
         *,
         quality_menu: bool = False,
     ) -> bool:
+        privacy = getattr(self.cfg, "privacy", None)
+        scene = get_scene(event)
+        if not scene:
+            try:
+                scene = "c2c" if event.is_private_chat() else "group"
+            except Exception:
+                pass
+        if enabled_for_scene(privacy, scene):
+            redact_parse_result(result, privacy)
+
         groups = self._resolve_groups(result)
         ctx = _SendCtx(
             budget=_Budget(reply_budget(event, self.cfg.qq_reply_budget_override)),

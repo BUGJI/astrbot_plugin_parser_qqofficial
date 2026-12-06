@@ -21,6 +21,7 @@ from .exception import (
     SizeLimitException,
     ZeroSizeException,
 )
+from .privacy import safe_log
 from .utils import LimitedSizeDict, generate_file_name, merge_av, safe_unlink
 
 P = ParamSpec("P")
@@ -109,11 +110,15 @@ class Downloader:
                     max_bytes = self.max_size * 1024 * 1024
 
                     if content_length == 0:
-                        logger.warning(f"媒体 url: {url}, 大小为 0, 取消下载")
+                        logger.warning(
+                            f"媒体 url: {safe_log(url, keep_path=False)}, 大小为 0, 取消下载"
+                        )
                         raise ZeroSizeException
                     if content_length and content_length > max_bytes:
                         logger.warning(
-                            f"媒体 url: {url} 大小 {content_length / 1024 / 1024:.2f} MB 超过 {self.max_size} MB, 取消下载"
+                            f"媒体 url: {safe_log(url, keep_path=False)} 大小 "
+                            f"{content_length / 1024 / 1024:.2f} MB 超过 "
+                            f"{self.max_size} MB, 取消下载"
                         )
                         raise SizeLimitException
 
@@ -130,7 +135,9 @@ class Downloader:
                                 bar.update(len(chunk))
 
                     if downloaded == 0:
-                        logger.warning(f"媒体 url: {url}, 实际大小为 0, 取消下载")
+                        logger.warning(
+                            f"媒体 url: {safe_log(url, keep_path=False)}, 实际大小为 0, 取消下载"
+                        )
                         raise ZeroSizeException
                     if content_length and downloaded < content_length:
                         raise ClientError(
@@ -146,7 +153,10 @@ class Downloader:
                 if attempt < retries:
                     await sleep(1 + attempt)
                     continue
-                logger.exception(f"下载失败 | url: {url}, file_path: {file_path}")
+                logger.exception(
+                    f"下载失败 | url: {safe_log(url, keep_path=False)}, "
+                    f"file_path: {file_path}"
+                )
                 raise DownloadException("媒体下载失败") from exc
         raise DownloadException("媒体下载失败")
 

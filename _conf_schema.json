@@ -214,7 +214,7 @@
             },
             "qq_markdown": {
                 "description": "Markdown 发送模式",
-                "hint": "auto：有标题或链接时用 Markdown（可点击链接）；off：始终纯文本",
+                "hint": "auto：解析结果有标题/链接时用 Markdown，命令输出也优先使用 Markdown；off：始终纯文本",
                 "type": "string",
                 "options": [
                     "auto",
@@ -278,6 +278,217 @@
                 "hint": "使用 Cron 表达式（分 时 日 月 周）定义。例如：“30 2 * * *” 表示每天 2:30 。留空表示禁用自动清理",
                 "type": "string",
                 "default": "30 2 * * *"
+            }
+        }
+    },
+    "account_pool": {
+        "description": "账号池",
+        "hint": "多账号健康调度，降低资源降级与中断。默认关闭；开启后可通过「/解析登录 <平台> 添加」绑定账号。首期支持 B站、网易云",
+        "type": "object",
+        "collapsed": true,
+        "items": {
+            "enabled": {
+                "description": "启用账号池",
+                "hint": "关闭时完全使用各解析器原有的单一 Cookie 配置，行为不变",
+                "type": "bool",
+                "default": false
+            },
+            "platforms": {
+                "description": "参与账号池的平台",
+                "hint": "可选：bilibili（B站）、ncm（网易云）。未选中的平台继续使用原有 Cookie 配置",
+                "type": "list",
+                "options": [
+                    "bilibili",
+                    "ncm"
+                ],
+                "default": [
+                    "bilibili",
+                    "ncm"
+                ]
+            },
+            "strategy": {
+                "description": "账号选择策略",
+                "hint": "健康加权随机：按成功率、失败次数和当前负载加权，推荐默认；轮询：按顺序轮流；最少使用：优先使用次数少的账号",
+                "type": "string",
+                "options": [
+                    "health_random",
+                    "round_robin",
+                    "least_used"
+                ],
+                "labels": [
+                    "健康加权随机",
+                    "轮询",
+                    "最少使用优先"
+                ],
+                "default": "health_random"
+            },
+            "max_concurrent_per_account": {
+                "description": "单账号最大并发",
+                "hint": "同一个账号同时最多处理几个解析请求。建议保持 1，降低触发平台风控的概率",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 5,
+                    "step": 1
+                },
+                "default": 1
+            },
+            "max_retry_accounts": {
+                "description": "失败换号次数",
+                "hint": "账号出现登录态/风控错误时，最多再换几个账号重试。0 表示不换号",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 5,
+                    "step": 1
+                },
+                "default": 2
+            },
+            "cooldown_seconds": {
+                "description": "账号失败冷却秒数",
+                "hint": "账号出现登录态/风控错误后暂停使用的基准时间，连续失败会按次数递增",
+                "type": "int",
+                "slider": {
+                    "min": 30,
+                    "max": 3600,
+                    "step": 30
+                },
+                "default": 300
+            },
+            "max_failures": {
+                "description": "最大连续失败次数",
+                "hint": "连续失败达到该次数后标记为失效，等待重新登录或管理员处理",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 3
+            },
+            "health_check_interval": {
+                "description": "健康检查间隔秒数",
+                "hint": "后台定期检查账号登录态并刷新能力信息。0 表示关闭自动检查",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 86400,
+                    "step": 300
+                },
+                "default": 1800
+            },
+            "fallback_to_default": {
+                "description": "无可用账号时回退默认凭证",
+                "hint": "开启后，号池没有可用账号时会退回各解析器原有的 Cookie/匿名模式，避免解析直接失败",
+                "type": "bool",
+                "default": true
+            },
+            "quality_guard": {
+                "description": "画质/音质能力匹配",
+                "hint": "请求高画质或无损音质时，优先选择具备登录态/VIP 的账号；没有匹配账号时静默使用可用账号并降级",
+                "type": "bool",
+                "default": true
+            },
+            "bind_permission": {
+                "description": "谁可以绑定账号",
+                "hint": "管理员：仅机器人管理员；白名单：管理员加下方名单中的用户；所有人：任意用户。普通用户只能管理自己绑定的账号",
+                "type": "string",
+                "options": [
+                    "admin",
+                    "whitelist",
+                    "everyone"
+                ],
+                "labels": [
+                    "仅管理员",
+                    "管理员 + 白名单",
+                    "所有人"
+                ],
+                "default": "admin"
+            },
+            "bind_whitelist": {
+                "description": "允许绑定账号的用户",
+                "hint": "填写用户 sender_id 或会话 UMO；仅当「谁可以绑定账号」选择白名单时生效",
+                "type": "list",
+                "default": []
+            },
+            "bind_max_per_user": {
+                "description": "每个用户最多绑定数",
+                "hint": "仅限制普通用户，管理员不受限制。0 表示不限制",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 2
+            },
+            "bind_private_only": {
+                "description": "仅允许私聊绑定",
+                "hint": "开启后，普通用户只能在私聊中扫码/登录，避免群聊里暴露二维码或账号信息",
+                "type": "bool",
+                "default": true
+            }
+        }
+    },
+    "privacy": {
+        "description": "群聊脱敏",
+        "hint": "正文与号池 UID 按群聊/私聊区分；日志脱敏对整个插件生效。解析用的公开链接、媒体直链和按钮回调保持原样。",
+        "type": "object",
+        "collapsed": false,
+        "items": {
+            "enabled": {
+                "description": "启用群聊脱敏",
+                "hint": "关闭后正文 PII 和号池 UID 都不再打码。",
+                "type": "bool",
+                "default": true
+            },
+            "group_only": {
+                "description": "仅群聊生效",
+                "hint": "开启后私聊保持原样；关闭后私聊正文也会打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_phone": {
+                "description": "手机号打码",
+                "hint": "把 13812345678 显示为 138****5678。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_email": {
+                "description": "邮箱打码",
+                "hint": "把 abcdef@example.com 显示为 ab***@example.com。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_id_card": {
+                "description": "身份证打码",
+                "hint": "仅对校验位正确的 18 位身份证号做中段打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_qq": {
+                "description": "QQ 号打码",
+                "hint": "仅在号码前带 QQ / 扣扣 / 企鹅 等关键词时打码，避免误伤普通数字。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_wechat": {
+                "description": "微信号打码",
+                "hint": "仅在号码前带 微信 / wechat / vx 等关键词时打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_account_ids": {
+                "description": "号池 UID 打码",
+                "hint": "群聊里把账号 UID 显示为 123***890；昵称保留，私聊可看完整。",
+                "type": "bool",
+                "default": true
+            },
+            "redact_logs": {
+                "description": "日志脱敏",
+                "hint": "日志里的 URL query 只保留参数名、值打码，token/cookie 等键值也会打码。",
+                "type": "bool",
+                "default": true
             }
         }
     },

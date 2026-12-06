@@ -122,6 +122,47 @@ https://github.com/BUGJI/astrbot_plugin_parser_qqofficial
 | `proxy`（空） | 下载/请求代理地址 |
 | `clean_cron`（`30 2 * * *`） | 自动清理缓存的 Cron 周期 |
 
+### 账号池
+
+账号池默认关闭。开启后可绑定多个 B 站 / 网易云账号，解析时按健康度加权随机选择，账号失效会自动换号重试。
+
+| 配置项 | 说明 |
+| --- | --- |
+| `enabled`（false） | 账号池总开关 |
+| `platforms`（bilibili、ncm） | 参与账号池的平台 |
+| `strategy`（health_random） | `health_random` 健康加权随机 / `round_robin` 轮询 / `least_used` 最少使用优先 |
+| `max_concurrent_per_account`（1） | 单账号最大并发 |
+| `max_retry_accounts`（2） | 账号失效时最多换几个账号重试 |
+| `cooldown_seconds`（300） | 账号失败冷却基准秒数 |
+| `max_failures`（3） | 连续失败多少次标记失效 |
+| `health_check_interval`（1800） | 后台健康检查间隔，0 表示关闭 |
+| `fallback_to_default`（true） | 无可用账号时回退原有 Cookie/匿名模式 |
+| `quality_guard`（true） | 高画质/无损音质优先选择有登录态/VIP 的账号 |
+| `bind_permission`（admin） | 谁可以绑定账号：`admin` / `whitelist` / `everyone` |
+| `bind_whitelist` | 允许绑定的用户 sender_id 或会话 UMO |
+| `bind_max_per_user`（2） | 每个普通用户最多绑定账号数，0 表示不限制 |
+| `bind_private_only`（true） | 普通用户仅能在私聊中绑定 |
+
+账号文件保存在 `data/cookies/accounts/<平台>/`，请自行做好备份与权限保护。绑定进号池的账号会被所有解析请求共享使用；普通用户只能管理自己绑定的账号。群聊里展示账号列表时 UID 会自动中段打码（如 `123***890`），私聊可查看完整 UID。
+
+### 群聊脱敏
+
+正文与号池 UID 按群聊/私聊区分；日志脱敏对整个插件生效。解析用的公开链接、媒体直链、内嵌键盘和按钮回调保持原样。
+
+| 配置项 | 说明 |
+| --- | --- |
+| `enabled`（开） | 群聊脱敏总开关 |
+| `group_only`（开） | 仅群聊生效，私聊保持原样 |
+| `mask_phone`（开） | 手机号中段打码，如 `138****5678` |
+| `mask_email`（开） | 邮箱用户名打码，如 `ab***@example.com` |
+| `mask_id_card`（开） | 校验位正确的 18 位身份证号中段打码 |
+| `mask_qq`（开） | 仅在带 `QQ` / `扣扣` / `企鹅` 关键词时打码，避免误伤普通数字 |
+| `mask_wechat`（开） | 仅在带 `微信` / `wechat` / `vx` 关键词时打码 |
+| `mask_account_ids`（开） | 群聊里号池 UID 中段打码（如 `123***890`），昵称保留 |
+| `redact_logs`（开） | 日志 URL query 只保留参数名、值打码，`token` / `cookie` 等键值也会脱敏 |
+
+> 正文里的 URL 会原样跳过，不会因为打码破坏链接；纯数字内容 ID（如抖音 `aweme_id`）不会被手机号规则误伤。
+
 ### 解析器
 
 `parsers_template` 按平台分别配置，常见字段：`enable`（启用）、`cookies`（登录态）、`use_proxy`（走代理），以及各平台专属项（如 B 站 `video_quality` / `video_codec_list` / `block_pcdn`，Metube `metube_url` / `video_codec` / `video_format`，网易云 `audio_quality` / `audio_quality_fallback` / `embed_metadata` / `embed_lyrics`，小黑盒 `show_body_text` / `use_original_image` / `mixed_layout` / `video_send_mode`）。
@@ -134,7 +175,7 @@ https://github.com/BUGJI/astrbot_plugin_parser_qqofficial
 | 关闭解析 |      ADMIN            |    关闭当前会话的解析功能      |
 | 解析设置 |      用户            | 展示 Markdown 设置面板，可切换画质/音质/原图偏好与菜单开关 |
 | 解析帮助 |      用户            | 展示命令帮助页（别名 `/帮助`） |
-| 解析登录 |      ADMIN            | 统一登录入口：`/解析登录` 查看帮助，`/解析登录 状态` 汇总各平台状态，`/解析登录 B站 扫码`，`/解析登录 网易云 手机/短信/邮箱/扫码/刷新` |
+| 解析登录 |      按配置          | 统一登录入口：`/解析登录` 查看帮助，`/解析登录 状态` 查看登录与号池总览，`/解析登录 号池 [平台] [页码]` 查看完整账号列表，`/解析登录 B站 添加`、`/解析登录 网易云 添加/手机/短信/邮箱` 绑定账号；`账号 [页码]` / `删除` / `检测` / `启用` / `禁用` 管理号池。号池列表使用紧凑 Markdown（状态图标、成功/失败计数、异常汇总），超过 10 个账号自动分页。默认仅管理员可绑定，可通过账号池配置开放白名单或所有人 |
 | 撤回 |      ADMIN            | 撤回机器人自己发送的消息：`/撤回 [消息ID]`，不填 ID 时撤回最近一次直发消息（官方限制 2 分钟内，别名 `/撤回解析`） |
 | 画质菜单 |      用户            | 按用户开关解析后的画质/音质菜单：`/画质菜单 开`、`/画质菜单 关`、`/画质菜单 状态`（别名 `/画质面板`、`/音质菜单`、`/音质面板`，默认关闭） |
 | 画质 |      用户            | 设置个人视频画质偏好：`/画质 _1080P`、`/画质 720`、`/画质 默认`、`/画质 查看` |

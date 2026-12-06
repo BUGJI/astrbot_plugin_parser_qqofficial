@@ -8,6 +8,7 @@ from astrbot.api import logger
 
 from ..config import PluginConfig
 from ..download import Downloader
+from ..privacy import safe_log
 from ..utils import extract_json_text
 from .base import BaseParser, ParseException, Platform, handle
 
@@ -61,14 +62,14 @@ class XHSParser(BaseParser):
             return await self.parse_explore(f"{xhs_domain}/explore/{query}", xhs_id)
         except Exception as e:
             logger.warning(
-                f"parse_explore failed, error: {e}, fallback to parse_discovery"
+                f"parse_explore failed, error: {safe_log(e)}, fallback to parse_discovery"
             )
             return await self.parse_discovery(f"{xhs_domain}/discovery/item/{query}")
 
     async def parse_explore(self, url: str, xhs_id: str):
         async with self.session.get(url, headers=self.headers) as resp:
             html = await resp.text()
-            logger.debug(f"url: {resp.url} | status: {resp.status}")
+            logger.debug(f"url: {safe_log(resp.url)} | status: {resp.status}")
 
         json_obj = self._extract_initial_state_json(html)
 

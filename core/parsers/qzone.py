@@ -941,9 +941,8 @@ class QZoneParser(BaseParser):
                 author_name = candidate
                 break
         if not author_name:
-            author_name = parse_qs(urlsplit(page_url).query).get(
-                "res_uin", ["QQ空间用户"]
-            )[0]
+            # 兜底不要用 res_uin，否则群聊卡片会直接显示对方 QQ 号。
+            author_name = "QQ空间用户"
 
         avatar_url: str | None = None
         for selector in (

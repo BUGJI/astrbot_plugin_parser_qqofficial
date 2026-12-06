@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 import qrcode
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar
 
 from astrbot.api import logger
 
@@ -42,6 +42,35 @@ QR_STATUS_EXPIRED = 800
 QR_STATUS_WAITING = 801
 QR_STATUS_SCANNED = 802
 QR_STATUS_SUCCESS = 803
+
+QR_RISK_CONTROL_CODES = frozenset({-462, 460, 8810, 8821})
+"""网易云扫码登录常见的风控返回码。"""
+
+COOKIE_ATTRIBUTE_NAMES = frozenset(
+    {
+        "comment",
+        "domain",
+        "expires",
+        "httponly",
+        "max-age",
+        "partitioned",
+        "path",
+        "priority",
+        "samesite",
+        "secure",
+        "version",
+    }
+)
+"""Set-Cookie 属性名，正文 cookie 串里出现时需要剔除。"""
+
+# 网易云 803 响应的 Set-Cookie 可能非常长（MUSIC_U 近年明显变长），
+# aiohttp 默认单 header 上限 8190 字节，会导致读取响应头时直接抛异常。
+_MAX_HEADER_SIZE = 64 * 1024
+
+
+class NCMAuthError(Exception):
+    """网易云登录态失效。"""
+
 
 QUALITY_LABELS = {
     "standard": "标准 128K",
@@ -90,6 +119,7 @@ class NCMLogin:
         jar: CookieJar | None = None,
         session: ClientSession | None = None,
         proxy: str | None = None,
+        persist_config: bool = True,
     ) -> None:
         self.cfg = config
         self.parser_cfg = config.parser.ncm
@@ -98,6 +128,7 @@ class NCMLogin:
         )
         self._session = session
         self._owned_session: ClientSession | None = None
+        self._persist_config = persist_config
         self._proxy = (
             proxy
             if proxy is not None
@@ -115,6 +146,11 @@ class NCMLogin:
             self._owned_session = ClientSession(
                 proxy=self._proxy,
                 timeout=ClientTimeout(total=self.cfg.common_timeout),
+                # 由 NCMLogin 自己维护 Cookie，避免 aiohttp 再解析一遍；
+                # 同时放宽响应头上限，扫码 803 的 MUSIC_U 会超默认 8190 字节。
+                cookie_jar=DummyCookieJar(),
+                max_line_size=_MAX_HEADER_SIZE,
+                max_field_size=_MAX_HEADER_SIZE,
             )
         return self._owned_session
 
@@ -132,7 +168,8 @@ class NCMLogin:
         )
 
     def _csrf(self) -> str:
-        return self.jar.get(domain=NCM_DOMAIN, path="/", secure=True).get("__csrf", "")
+        cookies = self.jar.get(domain=NCM_DOMAIN, path="/", secure=True)
+        return cookies.get("__csrf") or cookies.get("__csrf_token", "")
 
     @staticmethod
     def _merge_cookie_header(cookie: str, extra_cookies: dict[str, str] | None) -> str:
@@ -145,6 +182,40 @@ class NCMLogin:
                 cookies[name] = value
         cookies.update(extra_cookies)
         return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+    @staticmethod
+    def _extract_body_cookie(body: dict) -> str:
+        """读取响应体里的 cookie 字段（字符串 / 字典 / 字符串列表）。"""
+        raw = body.get("cookie")
+        if isinstance(raw, str):
+            return raw.strip()
+        if isinstance(raw, dict):
+            return "; ".join(
+                f"{name}={value}"
+                for name, value in raw.items()
+                if name and value is not None and str(value).strip()
+            )
+        if isinstance(raw, (list, tuple)):
+            return "; ".join(
+                item.strip()
+                for item in raw
+                if isinstance(item, str) and item.strip()
+            )
+        return ""
+
+    @staticmethod
+    def _sanitize_cookie_string(cookies_str: str) -> str:
+        """只保留 name=value，剔除 Max-Age/Expires/Path 等属性段。"""
+        pairs: list[str] = []
+        for item in cookies_str.split(";"):
+            name, sep, value = item.strip().partition("=")
+            name = name.strip()
+            if not sep or not name:
+                continue
+            if name.casefold() in COOKIE_ATTRIBUTE_NAMES:
+                continue
+            pairs.append(f"{name}={value.strip()}")
+        return "; ".join(pairs)
 
     async def request(
         self,
@@ -171,26 +242,48 @@ class NCMLogin:
         async with self.session.post(
             url, data=params, headers=headers, proxy=self._proxy
         ) as resp:
-            set_cookies: list[str] = []
-            try:
-                set_cookies = list(resp.headers.getall("Set-Cookie", []))
-            except Exception:
-                set_cookies = []
-            if set_cookies:
-                self.jar.update_from_response(set_cookies)
-
+            status = resp.status
             text = await resp.text()
             try:
                 body = json.loads(text) if text else {}
             except Exception:
-                body = {"code": resp.status, "message": text[:200]}
+                body = {"code": status, "message": text[:200]}
 
             if not isinstance(body, dict):
-                body = {"code": resp.status, "message": str(body)[:200]}
+                body = {"code": status, "message": str(body)[:200]}
 
-            body_cookie = body.get("cookie")
-            if isinstance(body_cookie, str) and body_cookie.strip():
-                self.jar.replace_from_cookie_string(body_cookie)
+            # 先处理响应头，再以正文 cookie 为准覆盖。
+            # 803 的 Set-Cookie 可能超长，任何读取/解析失败都不能影响登录。
+            set_cookies: list[str] = []
+            try:
+                set_cookies = list(resp.headers.getall("Set-Cookie", []))
+            except Exception as e:
+                logger.debug(f"[NCM] 读取 Set-Cookie 失败: {e}")
+            if set_cookies:
+                logger.debug(
+                    f"[NCM] 收到 {len(set_cookies)} 个 Set-Cookie，"
+                    f"共 {sum(len(item) for item in set_cookies)} 字节"
+                )
+                try:
+                    self.jar.update_from_response(set_cookies)
+                except Exception as e:
+                    logger.debug(f"[NCM] 解析 Set-Cookie 失败: {e}")
+
+            body_cookie = self._extract_body_cookie(body)
+            if body_cookie:
+                sanitized = self._sanitize_cookie_string(body_cookie)
+                if sanitized:
+                    self.jar.replace_from_cookie_string(sanitized)
+                    # 正文 cookie 没带 MUSIC_U 时，回填响应头里的登录 Cookie。
+                    if set_cookies and not self.has_login():
+                        try:
+                            self.jar.update_from_response(set_cookies)
+                        except Exception as e:
+                            logger.debug(f"[NCM] 回填 Set-Cookie 失败: {e}")
+
+            if body.get("code") == 301 and self.has_login():
+                message = str(body.get("message") or body.get("msg") or "")
+                raise NCMAuthError(f"网易云登录态失效: {message}".strip())
             return body
 
     def persist(self) -> str:
@@ -199,11 +292,12 @@ class NCMLogin:
         if not cookie:
             return ""
 
-        try:
-            self.parser_cfg.cookies = cookie
-            self.cfg.save_config()
-        except Exception as e:
-            logger.warning(f"[NCM] 保存 Cookie 配置失败: {e}")
+        if self._persist_config:
+            try:
+                self.parser_cfg.cookies = cookie
+                self.cfg.save_config()
+            except Exception as e:
+                logger.warning(f"[NCM] 保存 Cookie 配置失败: {e}")
         return cookie
 
     async def login_status(self) -> dict:
@@ -268,10 +362,6 @@ class NCMLogin:
             message = str(body.get("message") or body.get("msg") or f"code={code}")
             return False, message, ""
 
-        body_cookie = body.get("cookie")
-        if isinstance(body_cookie, str) and body_cookie.strip():
-            self.jar.replace_from_cookie_string(body_cookie)
-
         if not self.has_login():
             return False, "登录成功但未获得 MUSIC_U，请检查账号状态", ""
 
@@ -334,14 +424,22 @@ class NCMLogin:
             code = 0
         message = str(body.get("message") or body.get("nickname") or "")
         if code == QR_STATUS_SUCCESS:
-            self.persist()
+            # 只有真正拿到 MUSIC_U 才落盘，避免把半截 Cookie 覆盖到配置里。
+            if self.has_login():
+                self.persist()
+            else:
+                logger.warning(
+                    "[NCM] 扫码返回 803，但响应中未找到 MUSIC_U"
+                )
         return code, message
 
 
 __all__ = [
+    "NCMAuthError",
     "NCMLogin",
     "NCM_DOMAIN",
     "QUALITY_LABELS",
+    "QR_RISK_CONTROL_CODES",
     "QR_STATUS_EXPIRED",
     "QR_STATUS_SCANNED",
     "QR_STATUS_SUCCESS",

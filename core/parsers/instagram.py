@@ -16,6 +16,7 @@ from ..config import PluginConfig
 from ..data import ImageContent, Platform, VideoContent
 from ..download import Downloader
 from ..exception import ParseException
+from ..privacy import safe_log
 from .base import BaseParser, handle
 
 
@@ -128,7 +129,7 @@ class InstagramParser(BaseParser):
                     "Instagram yt-dlp extract_info error (%s/%s): %s",
                     attempt,
                     max_attempts,
-                    exc,
+                    safe_log(exc),
                 )
             if attempt < max_attempts:
                 await asyncio.sleep(min(2 * attempt, 5))

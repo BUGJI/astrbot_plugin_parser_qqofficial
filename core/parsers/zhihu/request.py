@@ -11,6 +11,7 @@ from curl_cffi import requests as curl_requests
 from astrbot.api import logger
 
 from ...exception import ParseException
+from ...privacy import safe_log
 from .common import RequestContext
 
 
@@ -73,12 +74,14 @@ class ZhihuRequestMixin:
                 saw_invalid_target = True
                 logger.debug(
                     f"[知乎] {profile_name} 拿到的页面不是目标页: "
-                    f"{profile_url} -> {final_url}, status={status_code}"
+                    f"{safe_log(profile_url)} -> {safe_log(final_url)}, "
+                    f"status={status_code}"
                 )
             except Exception as exc:
                 last_error = exc
                 logger.debug(
-                    f"[知乎] {profile_name} 请求失败: {profile_url}, error={exc}"
+                    f"[知乎] {profile_name} 请求失败: {safe_log(profile_url)}, "
+                    f"error={safe_log(exc)}"
                 )
 
         if saw_challenge:
@@ -174,19 +177,21 @@ class ZhihuRequestMixin:
                 if validator(payload):
                     logger.debug(
                         f"[知乎] 使用 {profile_name} JSON 接口请求成功: "
-                        f"{profile_url} -> {final_url}"
+                        f"{safe_log(profile_url)} -> {safe_log(final_url)}"
                     )
                     return payload, headers
 
                 saw_invalid_target = True
                 logger.debug(
                     f"[知乎] {profile_name} JSON 接口拿到的不是目标数据: "
-                    f"{profile_url} -> {final_url}, status={status_code}"
+                    f"{safe_log(profile_url)} -> {safe_log(final_url)}, "
+                    f"status={status_code}"
                 )
             except Exception as exc:
                 last_error = exc
                 logger.debug(
-                    f"[知乎] {profile_name} JSON 接口请求失败: {profile_url}, error={exc}"
+                    f"[知乎] {profile_name} JSON 接口请求失败: "
+                    f"{safe_log(profile_url)}, error={safe_log(exc)}"
                 )
 
         if saw_challenge or saw_forbidden:

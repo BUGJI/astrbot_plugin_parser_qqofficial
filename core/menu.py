@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -23,6 +22,7 @@ from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.button_interaction import encode_button_callback
 
 from .qq_api import QQActor
+from .text import strip_markdown as _strip_markdown
 
 MAX_LABEL_CHARS = 10
 MAX_ROWS = 5
@@ -52,10 +52,6 @@ _STYLE_PORTABLE = {
     "success": Button.Style.SUCCESS,
     "danger": Button.Style.DANGER,
 }
-
-_MD_LINK = re.compile(r"!?\[([^\]]*)\]\(([^)]+)\)")
-_MD_BOLD = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
-
 
 @dataclass
 class MenuButton:
@@ -381,14 +377,6 @@ def menu_key(*parts: Any) -> tuple[str, ...]:
     return tuple(str(part or "") for part in parts)
 
 
-def _strip_markdown(text: str) -> str:
-    text = _MD_LINK.sub(lambda match: match.group(1) or match.group(2), text)
-    text = _MD_BOLD.sub(lambda match: match.group(1) or match.group(2), text)
-    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
-    text = text.replace("`", "")
-    return text.strip()
-
-
 _VALUE_LABELS = {
     "best": "最好",
     "worst": "最差",
@@ -646,7 +634,7 @@ def build_help_page() -> MenuPage:
             "- `/音质 [档位]`：查看或设置音频音质偏好；`默认` 清除",
             "- `/原图 开|关|默认`：设置或清除图片偏好",
             "- `/画质菜单 开|关|状态`：解析后是否追加画质/音质档位菜单",
-            "- `/解析登录`：管理员登录 B站 / 网易云",
+            "- `/解析登录`：登录 B站 / 网易云；`状态` 看总览，`号池` 看列表，支持多账号管理",
             "- `/开启解析`、`/关闭解析`：管理员开关当前会话解析",
             "- `/撤回 [消息ID]`：撤回机器人最近发送的消息",
         ]

@@ -17,12 +17,14 @@ from ..audio_tags import (
     embed_audio_tags,
     merge_lrc_lyrics,
 )
+from ..accounts import current_account
 from ..config import PluginConfig
 from ..data import Platform, QualityOption
 from ..download import Downloader
+from ..privacy import safe_log
 from ..utils import safe_unlink
 from .base import BaseParser, QualityRequest, get_quality_request, handle
-from .ncm_login import QUALITY_LABELS, NCMLogin
+from .ncm_login import NCM_DOMAIN, QUALITY_LABELS, NCMLogin
 
 QUALITY_LEVELS = ("standard", "exhigh", "lossless", "hires")
 FALLBACK_LEVELS = ("exhigh", "standard")
@@ -74,6 +76,47 @@ class NCMParser(BaseParser):
         else:
             self.headers.pop("cookie", None)
 
+    def required_capabilities(self) -> dict[str, bool] | None:
+        guard = getattr(self.cfg.account_pool, "quality_guard", None)
+        if guard is not None and not bool(guard):
+            return {"logged_in": True}
+        request = get_quality_request("audio")
+        key = request.key if request else self.audio_quality
+        if key in {"lossless", "hires"}:
+            return {"logged_in": True, "vip": True}
+        return {"logged_in": True}
+
+    def _account_jar(self):
+        lease = current_account()
+        if lease is None:
+            return self.cookiejar
+        jar = lease.cookie_jar(NCM_DOMAIN)
+        if not jar.get(domain=NCM_DOMAIN, path="/", secure=True).get("MUSIC_U"):
+            raise ValueError("网易云账号登录态失效（缺少 MUSIC_U）")
+        return jar
+
+    def _account_headers(self) -> dict[str, str]:
+        jar = self._account_jar()
+        headers = dict(self.headers)
+        cookie = jar.cookies_str
+        if cookie:
+            headers["cookie"] = cookie
+        else:
+            headers.pop("cookie", None)
+        return headers
+
+    @staticmethod
+    def _sync_lease_jar(jar) -> None:
+        lease = current_account()
+        if lease is None:
+            return
+        try:
+            lease.update_cookie_jar(jar)
+            if lease.released:
+                lease.persist()
+        except Exception as exc:
+            logger.debug(f"[NCM] 同步账号 Cookie 失败: {safe_log(exc)}")
+
     @handle("163cn.tv", r"163cn\.tv/(?P<short_key>\w+)")
     async def _parse_short(self, searched: Match[str]):
         short_url = f"https://163cn.tv/{searched.group('short_key')}"
@@ -89,12 +132,13 @@ class NCMParser(BaseParser):
         detail_url = (
             f"https://music.163.com/api/song/detail/?id={song_id}&ids=[{song_id}]"
         )
+        account_headers = self._account_headers()
         # 1. 取歌曲元数据
-        async with self.session.get(detail_url, headers=self.headers) as resp:
+        async with self.session.get(detail_url, headers=account_headers) as resp:
             if resp.status >= 400:
                 raise ClientError(f"[NCM] 获取歌曲信息失败 HTTP {resp.status}")
             detail_json = await resp.json(content_type=None)
-            logger.debug(f"[NCM] 歌曲信息: {detail_json}")
+            logger.debug(f"[NCM] 歌曲信息: {safe_log(detail_json, limit=300)}")
 
         songs = detail_json.get("songs") or []
         if not songs:
@@ -118,9 +162,14 @@ class NCMParser(BaseParser):
         # 2. 取播放地址（偏好音质失败时按降级档位重试）
         request = get_quality_request("audio")
         play_info = await self._get_play_info(song_id, request=request)
+        if request:
+            lease = current_account()
+            actual = str(play_info.get("level") or "")
+            if lease is not None and actual and actual != request.key:
+                lease.report_quality_mismatch(request.key, actual)
         audio_url = play_info.get("url") or ""
         if not audio_url:
-            raise ValueError("[NCM] 无法获取播放地址（可能受版权或登录态限制）")
+            raise ValueError("[NCM] 无法获取播放地址（可能受版权或 VIP 限制）")
 
         # 3. 组装结果
         author = self.create_author(author_name, author_avatar)
@@ -137,7 +186,7 @@ class NCMParser(BaseParser):
         audio_task = self.downloader.download_audio(
             audio_url,
             audio_name=audio_name,
-            headers=self.headers,
+            headers=self._account_headers(),
             proxy=self.proxy,
         )
         # 语音形式会被 QQ 转码为 silk，标签必然丢失，仅在文件模式下写入
@@ -235,8 +284,13 @@ class NCMParser(BaseParser):
 
     async def _get_lyrics(self, song_id: str) -> str:
         """获取并合并原文/翻译歌词，失败返回空串。"""
+        jar = self._account_jar()
         login = NCMLogin(
-            self.cfg, jar=self.cookiejar, session=self.session, proxy=self.proxy
+            self.cfg,
+            jar=jar,
+            session=self.session,
+            proxy=self.proxy,
+            persist_config=False,
         )
         try:
             body = await login.request(
@@ -244,8 +298,11 @@ class NCMParser(BaseParser):
                 {"id": song_id, "lv": -1, "kv": -1, "tv": -1},
             )
         except Exception as exc:
-            logger.debug(f"[NCM] 获取歌词失败: {exc!r}")
+            logger.debug(f"[NCM] 获取歌词失败: {safe_log(exc)}")
             return ""
+        finally:
+            self._sync_lease_jar(jar)
+            await login.close()
 
         lrc = str((body.get("lrc") or {}).get("lyric") or "")
         tlyric = str((body.get("tlyric") or {}).get("lyric") or "")
@@ -273,36 +330,46 @@ class NCMParser(BaseParser):
     async def _get_play_info(
         self, song_id: str, request: QualityRequest | None = None
     ) -> dict:
+        jar = self._account_jar()
         login = NCMLogin(
-            self.cfg, jar=self.cookiejar, session=self.session, proxy=self.proxy
+            self.cfg,
+            jar=jar,
+            session=self.session,
+            proxy=self.proxy,
+            persist_config=False,
         )
-        if request and request.strict:
-            # 显式选择：只尝试该档位，失败即报错
-            levels = [request.key]
-        elif request:
-            # 用户偏好：先试偏好档位，再回退到平台默认梯度
-            levels = [request.key, *self._quality_levels()]
-        else:
-            levels = self._quality_levels()
-        levels = list(dict.fromkeys(levels))
-        for level in levels:
-            item = await self._fetch_play_item(login, song_id, level)
-            if item:
-                return item
-
-        if (request is None or not request.strict) and self._should_try_refresh():
-            logger.info("[NCM] 所有音质档位均失败，尝试刷新登录状态")
-            if await self._try_refresh(login):
-                item = await self._fetch_play_item(login, song_id, levels[0])
+        try:
+            if request and request.strict:
+                # 显式选择：只尝试该档位，失败即报错
+                levels = [request.key]
+            elif request:
+                # 用户偏好：先试偏好档位，再回退到平台默认梯度
+                levels = [request.key, *self._quality_levels()]
+            else:
+                levels = self._quality_levels()
+            levels = list(dict.fromkeys(levels))
+            for level in levels:
+                item = await self._fetch_play_item(login, song_id, level)
                 if item:
                     return item
 
-        if request and request.strict:
-            label = QUALITY_LABELS.get(request.key, request.key)
-            raise ValueError(
-                f"[NCM] 所选音质 {label} 不可用（可能受版权、VIP 或登录态限制）"
-            )
-        raise ValueError("[NCM] 无法获取播放地址（可能受版权、VIP 或登录态限制）")
+            if (request is None or not request.strict) and self._should_try_refresh(
+                jar
+            ):
+                logger.info("[NCM] 所有音质档位均失败，尝试刷新登录状态")
+                if await self._try_refresh(login):
+                    item = await self._fetch_play_item(login, song_id, levels[0])
+                    if item:
+                        return item
+
+            if request and request.strict:
+                label = QUALITY_LABELS.get(request.key, request.key)
+                raise ValueError(
+                    f"[NCM] 所选音质 {label} 不可用（可能受版权或 VIP 限制）"
+                )
+            raise ValueError("[NCM] 无法获取播放地址（可能受版权或 VIP 限制）")
+        finally:
+            self._sync_lease_jar(jar)
 
     async def _fetch_play_item(
         self, login: NCMLogin, song_id: str, level: str
@@ -316,8 +383,7 @@ class NCMParser(BaseParser):
             },
             extra_cookies={"os": "pc"},
         )
-        if self.headers.get("cookie") != self.cookiejar.cookies_str:
-            self.reload_cookie()
+        self._sync_lease_jar(login.jar)
 
         data = body.get("data") or []
         item = data[0] if isinstance(data, list) and data else {}
@@ -335,7 +401,8 @@ class NCMParser(BaseParser):
             actual = str(item.get("level") or level)
             logger.debug(
                 f"[NCM] 请求音质 {QUALITY_LABELS.get(level, level)} -> "
-                f"实际 {actual}, type={item.get('type')}, url={url[:80]}"
+                f"实际 {actual}, type={item.get('type')}, "
+                f"url={safe_log(url, limit=100)}"
             )
             return item
 
@@ -346,8 +413,8 @@ class NCMParser(BaseParser):
             )
         return None
 
-    def _should_try_refresh(self) -> bool:
-        cookies = self.cookiejar.get(domain="music.163.com", path="/", secure=True)
+    def _should_try_refresh(self, jar) -> bool:
+        cookies = jar.get(domain="music.163.com", path="/", secure=True)
         if not cookies.get("MUSIC_U"):
             return False
         now = time.monotonic()
@@ -360,10 +427,12 @@ class NCMParser(BaseParser):
         try:
             ok, message = await login.refresh(force=True)
         except Exception as e:
-            logger.warning(f"[NCM] 刷新登录状态失败: {e!r}")
+            logger.warning(f"[NCM] 刷新登录状态失败: {safe_log(e)}")
             return False
         if ok:
-            self.reload_cookie()
+            self._sync_lease_jar(login.jar)
+            if current_account() is None:
+                self.reload_cookie()
             logger.info("[NCM] 登录状态已刷新")
         else:
             logger.warning(f"[NCM] 刷新登录状态未成功: {message}")
@@ -403,7 +472,9 @@ class NCMParser(BaseParser):
     async def _parse_private_outer(self, searched: Match[str]):
         # 整条原始 URL 就是直链
         private_url = searched.group(0)
-        logger.debug(f"[NCM] 私人直链: {private_url}")
+        logger.debug(
+            f"[NCM] 私人直链: {safe_log(private_url, keep_path=False)}"
+        )
         audio = self.create_audio_content(private_url)
         return self.result(
             title="网易云音乐（私人直链）",

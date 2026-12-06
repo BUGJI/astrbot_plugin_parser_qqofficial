@@ -11,6 +11,7 @@ from astrbot.core.message.components import At, Image, Json, Plain, Reply
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.message_type import MessageType
 
+from .core.accounts import AccountPoolManager, account_context, is_auth_error
 from .core.clean import CacheCleaner
 from .core.config import PluginConfig
 from .core.data import AudioContent, VideoContent
@@ -21,6 +22,7 @@ from .core.login import (
     LoginQRCode,
     LoginRegistry,
     NeteaseLoginProvider,
+    presenter,
 )
 from .core.menu import (
     NAV_TTL,
@@ -43,10 +45,12 @@ from .core.preferences import (
     PreferenceStore,
     resolve_preference,
 )
-from .core.qq_api import QQActor
+from .core.privacy import account_ids_for_scene, safe_display, safe_log
+from .core.qq_api import QQActor, get_scene
 from .core.quality import QualityMenuRegistry
 from .core.render import Renderer
 from .core.sender import MessageSender
+from .core.text import MAX_MESSAGE_CHARS, strip_markdown
 from .core.utils import (
     extract_card_url,
     extract_json_url,
@@ -56,12 +60,35 @@ from .core.utils import (
 LOGIN_COMMAND = "解析登录"
 LOGIN_HELP_ALIASES = {"帮助", "help", "用法", "-h", "--help"}
 LOGIN_STATUS_ALIASES = {"状态", "status"}
+LOGIN_POOL_ALIASES = {"号池", "账号池", "pool"}
+LOGIN_BIND_ACTIONS = {
+    "扫码",
+    "qr",
+    "qrcode",
+    "登录",
+    "login",
+    "添加",
+    "add",
+    "手机",
+    "phone",
+    "短信",
+    "sms",
+    "邮箱",
+    "email",
+}
+LOGIN_LIST_ACTIONS = {"账号", "账号列表", "列表", "我的账号", "accounts", "list"}
+LOGIN_DELETE_ACTIONS = {"删除", "移除", "delete", "remove"}
+LOGIN_CHECK_ACTIONS = {"检测", "检查", "check"}
+LOGIN_DISABLE_ACTIONS = {"禁用", "disable"}
+LOGIN_ENABLE_ACTIONS = {"启用", "enable"}
 
 
 class ParserPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.cfg = PluginConfig(config, context=context)
+        # 账号池
+        self.account_pool = AccountPoolManager(self.cfg)
         # 渲染器
         self.renderer = Renderer(self.cfg)
         # 下载器
@@ -99,9 +126,13 @@ class ParserPlugin(Star):
         await asyncio.to_thread(Renderer.load_resources)
         # 注册解析器
         self._register_parser()
+        # 启动号池健康检查
+        await self.account_pool.start()
 
     async def terminate(self):
         """插件卸载时触发"""
+        # 停止号池健康检查
+        await self.account_pool.stop()
         # 关下载器里的会话
         await self.downloader.close()
         # 关所有解析器里的会话 (去重后的实例)
@@ -146,6 +177,7 @@ class ParserPlugin(Star):
 
             # 一个平台一个 parser 实例
             parser = cls(self.cfg, self.downloader)
+            parser.account_pool = self.account_pool
             self.parsers[platform_name] = parser
 
             # 关键词 → parser（同关键词后注册者覆盖，需显式告警）
@@ -229,7 +261,7 @@ class ParserPlugin(Star):
         is_card = str(raw_type) == "3" or "卡片消息" in combined_text
         card_url = extract_card_url(combined_text, raw_data) if is_card else None
         if card_url:
-            logger.debug(f"解析卡片链接: {card_url}")
+            logger.debug(f"解析卡片链接: {safe_log(card_url)}")
             text = card_url
         else:
             # 兼容 Json 卡片组件（部分平台）
@@ -237,7 +269,7 @@ class ParserPlugin(Star):
             for seg in chain:
                 if isinstance(seg, Json):
                     json_url = extract_json_url(seg.data)
-                    logger.debug(f"解析Json组件: {json_url}")
+                    logger.debug(f"解析Json组件: {safe_log(json_url)}")
                     if json_url:
                         break
             text = json_url or combined_text
@@ -276,12 +308,12 @@ class ParserPlugin(Star):
                 break
         if searched is None:
             return
-        logger.debug(f"匹配结果: {keyword}, {searched}")
+        logger.debug(f"匹配结果: {keyword}, {safe_log(searched)}")
 
         # 基于link防抖
         link = searched.group(0)
         if self.debouncer.hit_link(umo, link):
-            logger.warning(f"[链接防抖] 链接 {link} 在防抖时间内，跳过解析")
+            logger.warning(f"[链接防抖] 链接 {safe_log(link)} 在防抖时间内，跳过解析")
             return
 
         # 解析（注入用户偏好：用户设置优先于平台全局配置）
@@ -323,7 +355,9 @@ class ParserPlugin(Star):
         try:
             result = await self.parse_url(url, user_id=self._pref_user_id(event))
         except Exception as e:
-            logger.warning(f"[按钮] 重新解析失败: {url}, error: {e}")
+            logger.warning(
+                f"[按钮] 重新解析失败: {safe_log(url)}, error: {safe_log(e)}"
+            )
             return
 
         await self.sender.send_parse_result(event, result)
@@ -479,12 +513,25 @@ class ParserPlugin(Star):
             pass
 
         try:
-            result = await parser.parse_with_quality(
-                url, quality or None, kind=kind, strict=True
-            )
+            capability = None
+            if quality:
+                with quality_context(
+                    {kind: QualityRequest(quality, kind, strict=True)}
+                ):
+                    capability = parser.required_capabilities()
+
+            async def factory():
+                return await parser.parse_with_quality(
+                    url, quality or None, kind=kind, strict=True
+                )
+
+            result = await self._parse_with_account(parser, factory, capability)
         except Exception as e:
             self.menu_registry.release_action(key)
-            logger.warning(f"[画质菜单] 重新解析失败: {url}, quality={quality}, {e!r}")
+            logger.warning(
+                f"[画质菜单] 重新解析失败: {safe_log(url)}, "
+                f"quality={quality}, {safe_log(e)}"
+            )
             await event.send(event.plain_result(f"切换失败：{e}"))
             return
 
@@ -591,7 +638,7 @@ class ParserPlugin(Star):
         try:
             page = await self._menu_route(event, data)
         except Exception as e:
-            logger.warning(f"[菜单] 处理点击失败: {e!r}")
+            logger.warning(f"[菜单] 处理点击失败: {safe_log(e)}")
             self.menu_store.release_action(key)
             await event.send(event.plain_result("菜单处理失败，请重试"))
             return
@@ -712,7 +759,7 @@ class ParserPlugin(Star):
         try:
             await self.put_kv_data(key, enabled)
         except Exception as e:
-            logger.warning(f"[菜单] 保存画质菜单开关失败: {e!r}")
+            logger.warning(f"[菜单] 保存画质菜单开关失败: {safe_log(e)}")
             await event.send(event.plain_result("保存画质菜单开关失败"))
             return
         self._quality_pref_cache[key] = enabled
@@ -758,6 +805,50 @@ class ParserPlugin(Star):
             self.preferences.get("*", user_id, "image"), IMAGE_VALUES
         )
 
+    async def _parse_with_account(self, parser: BaseParser, factory, capability=None):
+        """在号池租约上下文中执行解析，账号失效时自动换号重试。"""
+        platform = parser.platform.name
+        if not self.account_pool.enabled(platform):
+            with account_context(None):
+                return await factory()
+
+        retries = 0
+        try:
+            retries = max(
+                0, int(getattr(self.cfg.account_pool, "max_retry_accounts", 2) or 0)
+            )
+        except (TypeError, ValueError):
+            retries = 2
+
+        last_error: Exception | None = None
+        for attempt in range(retries + 1):
+            lease = None
+            try:
+                async with self.account_pool.lease(platform, capability) as lease:
+                    with account_context(lease):
+                        try:
+                            result = await factory()
+                        except Exception as exc:
+                            if lease is not None:
+                                lease.report_failure(
+                                    auth=is_auth_error(exc), reason=str(exc)
+                                )
+                            raise
+                    if lease is not None:
+                        lease.report_success()
+                    return result
+            except Exception as exc:
+                last_error = exc
+                if lease is None or not is_auth_error(exc) or attempt >= retries:
+                    raise
+                logger.warning(
+                    f"[号池][{platform}] 账号失效，换号重试 "
+                    f"({attempt + 1}/{retries}): {safe_log(exc)}"
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("解析失败")
+
     async def _parse_with_preferences(
         self,
         parser: BaseParser,
@@ -767,10 +858,14 @@ class ParserPlugin(Star):
     ):
         requests = self._quality_requests(parser.platform.name, user_id)
         image = self._image_preference(user_id)
-        if not requests and image is None:
-            return await parser.parse(keyword, searched)
         with quality_context(requests, image=image):
-            return await parser.parse(keyword, searched)
+            capability = parser.required_capabilities()
+
+        async def factory():
+            with quality_context(requests, image=image):
+                return await parser.parse(keyword, searched)
+
+        return await self._parse_with_account(parser, factory, capability)
 
     @staticmethod
     def _global_quality(parser: BaseParser, kind: str) -> str | None:
@@ -780,15 +875,19 @@ class ParserPlugin(Star):
 
     def _quality_report(self, user_id: str, kind: str) -> str:
         label = "画质" if kind == "video" else "音质"
-        lines = [f"{label}偏好（用户设置 > 平台全局）："]
         supported = [
             (name, parser)
             for name, parser in self.parsers.items()
             if parser.allowed_quality_values(kind)
         ]
         if not supported:
-            lines.append("当前没有启用支持该偏好的平台")
-            return "\n".join(lines)
+            return f"## {label}偏好\n\n当前没有启用支持该偏好的平台。"
+
+        lines = [
+            f"## {label}偏好",
+            "优先级：用户 > 平台全局 > 默认",
+            "",
+        ]
         for name, parser in supported:
             allowed = parser.allowed_quality_values(kind) or ()
             value = resolve_preference(
@@ -800,12 +899,13 @@ class ParserPlugin(Star):
                 value = self._global_quality(parser, kind)
                 source = "全局" if value else "默认"
             display = f"{value}（{source}）" if value else "未设置"
-            lines.append(f"- {parser.platform.display_name}: {display}")
-        lines.append("可选档位：")
+            lines.append(f"**{parser.platform.display_name}**：{display}")
+
+        lines.extend(["", "**可选档位**", ""])
         for name, parser in supported:
             allowed = parser.allowed_quality_values(kind) or ()
-            lines.append(f"- {parser.platform.display_name}: {'、'.join(allowed)}")
-        lines.append(f"设置：/{label} <档位>；清除：/{label} 默认")
+            lines.append(f"- {parser.platform.display_name}：{'、'.join(allowed)}")
+        lines.extend(["", f"> 设置：/{label} 档位 · 清除：/{label} 默认"])
         return "\n".join(lines)
 
     @staticmethod
@@ -817,22 +917,25 @@ class ParserPlugin(Star):
             tokens = tokens[1:]
         return tokens
 
-    async def _handle_quality_pref(self, event: AstrMessageEvent, kind: str):
+    async def _handle_quality_pref(
+        self, event: AstrMessageEvent, kind: str
+    ) -> None:
         label = "画质" if kind == "video" else "音质"
         user_id = self._pref_user_id(event)
         args = self._pref_args(
             event, label, "视频画质" if kind == "video" else "音频音质"
         )
         if not args or args[0].casefold() in {"查看", "状态", "status"}:
-            yield event.plain_result(self._quality_report(user_id, kind))
+            await self._send_text(event, self._quality_report(user_id, kind))
             return
         token = args[0]
         if token.casefold() in {"默认", "重置", "清除", "reset", "default"}:
             count = await self.preferences.aclear_kind(user_id, kind)
-            yield event.plain_result(
+            await self._send_text(
+                event,
                 f"已清除你的{label}偏好（{count} 项）"
                 if count
-                else f"你还没有设置{label}偏好"
+                else f"你还没有设置{label}偏好",
             )
             return
 
@@ -850,25 +953,27 @@ class ParserPlugin(Star):
             await self.preferences.aset(name, user_id, kind, matched)
             applied.append(f"{parser.platform.display_name}={matched}")
         if applied:
-            yield event.plain_result(
-                f"已将{label}偏好设为：{'、'.join(applied)}\n之后解析将优先使用该档位。"
+            await self._send_text(
+                event,
+                f"已将{label}偏好设为：{'、'.join(applied)}\n\n"
+                "> 之后解析将优先使用该档位。",
             )
         else:
-            yield event.plain_result(
-                f"没有平台支持档位 {token}\n\n{self._quality_report(user_id, kind)}"
+            await self._send_text(
+                event,
+                f"没有平台支持档位 {token}\n\n"
+                f"{self._quality_report(user_id, kind)}",
             )
 
     @filter.command("画质", alias={"视频画质"})
     async def cmd_video_quality(self, event: AstrMessageEvent):
         """查看/设置个人画质偏好：/画质 <档位> | /画质 默认"""
-        async for result in self._handle_quality_pref(event, "video"):
-            yield result
+        await self._handle_quality_pref(event, "video")
 
     @filter.command("音质", alias={"音频音质"})
     async def cmd_audio_quality(self, event: AstrMessageEvent):
         """查看/设置个人音质偏好：/音质 <档位> | /音质 默认"""
-        async for result in self._handle_quality_pref(event, "audio"):
-            yield result
+        await self._handle_quality_pref(event, "audio")
 
     @filter.command("原图", alias={"原图画质"})
     async def cmd_image_preference(self, event: AstrMessageEvent):
@@ -909,11 +1014,13 @@ class ParserPlugin(Star):
                     self.cfg,
                     enabled=bilibili is not None,
                     login=getattr(bilibili, "login", None),
+                    pool=self.account_pool,
                 ),
                 NeteaseLoginProvider(
                     self.cfg,
                     enabled=ncm is not None,
                     parser=ncm if isinstance(ncm, NCMParser) else None,
+                    pool=self.account_pool,
                 ),
             ]
         )
@@ -928,47 +1035,391 @@ class ParserPlugin(Star):
             tokens = tokens[1:]
         return tokens
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    def _login_owner(self, event: AstrMessageEvent) -> str:
+        try:
+            sender = str(event.get_sender_id() or "")
+        except Exception:
+            sender = ""
+        return sender or str(event.unified_msg_origin)
+
+    def _mask_account_ids(self, event: AstrMessageEvent) -> bool:
+        privacy = getattr(self.cfg, "privacy", None)
+        scene = get_scene(event)
+        if not scene:
+            try:
+                scene = "c2c" if event.is_private_chat() else "group"
+            except Exception:
+                pass
+        return account_ids_for_scene(privacy, scene)
+
+    def _can_bind(self, event: AstrMessageEvent) -> bool:
+        if self._is_admin(event):
+            return True
+        permission = str(
+            getattr(self.cfg.account_pool, "bind_permission", "admin") or "admin"
+        ).casefold()
+        if permission == "everyone":
+            return True
+        if permission == "whitelist":
+            whitelist = {
+                str(item)
+                for item in (
+                    getattr(self.cfg.account_pool, "bind_whitelist", None) or []
+                )
+            }
+            return (
+                self._login_owner(event) in whitelist
+                or str(event.unified_msg_origin) in whitelist
+            )
+        return False
+
+    def _bind_private_allowed(self, event: AstrMessageEvent) -> bool:
+        if self._is_admin(event):
+            return True
+        private_only = getattr(self.cfg.account_pool, "bind_private_only", None)
+        if private_only is not None and not bool(private_only):
+            return True
+        try:
+            return bool(event.is_private_chat())
+        except Exception:
+            return False
+
+    def _command_markdown_enabled(self) -> bool:
+        mode = getattr(self.cfg, "qq_markdown", "auto")
+        return str(mode or "auto").lower() != "off"
+
+    async def _send_text(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        *,
+        markdown: bool = True,
+    ) -> bool:
+        """发送命令文本：优先 Markdown，失败或关闭时回退纯文本。"""
+        text = str(text or "").strip()
+        if not text:
+            return False
+        if len(text) > MAX_MESSAGE_CHARS:
+            text = text[: MAX_MESSAGE_CHARS - 1].rstrip() + "…"
+
+        if markdown and self._command_markdown_enabled():
+            result = event.chain_result([Plain(text)])
+            result.use_markdown(True)
+            try:
+                await event.send(result)
+                return True
+            except Exception as exc:
+                logger.warning(f"[命令] Markdown 发送失败，回退纯文本: {exc!r}")
+
+        try:
+            await event.send(event.plain_result(strip_markdown(text)))
+            return True
+        except Exception as exc:
+            logger.error(f"[命令] 纯文本发送失败: {exc!r}")
+            return False
+
+    async def _send_login_status(
+        self,
+        event: AstrMessageEvent,
+        registry: LoginRegistry,
+        *,
+        is_admin: bool,
+        owner_id: str,
+    ) -> None:
+        sections: list[presenter.StatusSection] = []
+        if is_admin:
+            snapshots = {
+                snapshot.platform: snapshot
+                for snapshot in self.account_pool.snapshots(is_admin=True)
+            }
+            for provider, status in await registry.status_entries():
+                sections.append(
+                    presenter.StatusSection(
+                        provider.display_name,
+                        status,
+                        snapshots.pop(provider.key, None),
+                    )
+                )
+            for snapshot in snapshots.values():
+                sections.append(
+                    presenter.StatusSection(snapshot.display, None, snapshot)
+                )
+        else:
+            for snapshot in self.account_pool.snapshots(
+                owner_id=owner_id,
+                is_admin=False,
+            ):
+                sections.append(
+                    presenter.StatusSection(snapshot.display, None, snapshot)
+                )
+        await self._send_text(
+            event,
+            presenter.format_status(
+                sections,
+                is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
+            ),
+        )
+
+    async def _send_login_pool(
+        self,
+        event: AstrMessageEvent,
+        registry: LoginRegistry,
+        *,
+        is_admin: bool,
+        owner_id: str,
+        platform_token: str = "",
+        page: int = 1,
+    ) -> None:
+        if platform_token:
+            provider = registry.resolve(platform_token)
+            if provider is None:
+                await self._send_text(
+                    event,
+                    f"未找到平台「{platform_token}」。\n\n"
+                    "> 发送 /解析登录 查看完整帮助",
+                )
+                return
+            snapshot = self.account_pool.snapshot(
+                provider.key,
+                owner_id=owner_id,
+                is_admin=is_admin,
+            )
+            await self._send_text(
+                event,
+                presenter.format_pool(
+                    snapshot,
+                    page=page,
+                    mask_ids=self._mask_account_ids(event),
+                ),
+            )
+            return
+
+        snapshots = self.account_pool.snapshots(
+            owner_id=owner_id,
+            is_admin=is_admin,
+        )
+        await self._send_text(
+            event,
+            presenter.format_pool_all(
+                snapshots,
+                page=page,
+                mask_ids=self._mask_account_ids(event),
+            ),
+        )
+
     @filter.command(LOGIN_COMMAND)
     async def parser_login(self, event: AstrMessageEvent):
-        """统一的解析登录入口：B站 / 网易云（仅管理员）"""
+        """统一的解析登录入口：B站 / 网易云（按配置决定谁可以绑定）"""
         args = self._login_args(event)
         registry = self._login_registry()
+        is_admin = self._is_admin(event)
+        owner_id = "admin" if is_admin else self._login_owner(event)
 
         if not args or args[0].casefold() in LOGIN_HELP_ALIASES:
-            yield event.plain_result(registry.help_text())
+            await self._send_text(event, registry.help_text())
             return
 
         token = args[0]
+        if token.casefold() in LOGIN_POOL_ALIASES:
+            platform_token = args[1] if len(args) > 1 else ""
+            page = 1
+            if len(args) > 2 and args[2].isdigit():
+                page = int(args[2])
+            await self._send_login_pool(
+                event,
+                registry,
+                is_admin=is_admin,
+                owner_id=owner_id,
+                platform_token=platform_token,
+                page=page,
+            )
+            return
+
         if token.casefold() in LOGIN_STATUS_ALIASES:
-            lines = await registry.status_all()
-            yield event.plain_result("\n".join(lines))
+            await self._send_login_status(
+                event,
+                registry,
+                is_admin=is_admin,
+                owner_id=owner_id,
+            )
             return
 
         provider = registry.resolve(token)
         if provider is None:
-            yield event.plain_result(f"未知平台：{token}\n\n{registry.help_text()}")
+            names = "、".join(
+                item.display_name for item in registry.available_providers
+            ) or "无"
+            await self._send_text(
+                event,
+                f"未找到平台「{token}」。可用平台：{names}。\n\n"
+                "> 发送 /解析登录 查看完整帮助",
+            )
             return
         if not provider.available():
-            yield event.plain_result(
-                f"{provider.display_name}未启用，请先在插件配置中开启该平台解析"
+            await self._send_text(
+                event,
+                f"{provider.display_name}未启用，请先在插件配置中开启该平台解析。",
             )
             return
 
         action = args[1] if len(args) > 1 else provider.default_action
-        if action.casefold() in LOGIN_HELP_ALIASES:
-            yield event.plain_result(provider.help_text())
+        act = action.strip().casefold()
+        if act in LOGIN_HELP_ALIASES:
+            await self._send_text(event, registry.help_text())
+            return
+
+        if act in LOGIN_LIST_ACTIONS:
+            page = 1
+            if len(args) > 2 and args[2].isdigit():
+                page = int(args[2])
+            snapshot = self.account_pool.snapshot(
+                provider.key,
+                owner_id=owner_id,
+                is_admin=is_admin,
+            )
+            await self._send_text(
+                event,
+                presenter.format_pool(
+                    snapshot,
+                    page=page,
+                    mask_ids=self._mask_account_ids(event),
+                ),
+            )
+            return
+
+        if act in LOGIN_DELETE_ACTIONS:
+            if len(args) < 3:
+                await self._send_text(
+                    event,
+                    f"用法：/解析登录 {provider.display_name} 删除 【序号或uid】",
+                )
+                return
+            if not self.account_pool.enabled(provider.key):
+                await self._send_text(
+                    event, f"{provider.display_name}：号池未启用。"
+                )
+                return
+            ok, message = self.account_pool.remove_account(
+                provider.key,
+                args[2],
+                owner_id=owner_id,
+                is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
+            )
+            if ok:
+                snapshot = self.account_pool.snapshot(
+                    provider.key,
+                    owner_id=owner_id,
+                    is_admin=is_admin,
+                )
+                message += f"\n\n> 剩余 {len(snapshot.accounts)} 个账号"
+            await self._send_text(event, message)
+            return
+
+        if act in LOGIN_CHECK_ACTIONS:
+            if not is_admin:
+                await self._send_text(event, "仅管理员可以触发账号检测。")
+                return
+            if not self.account_pool.enabled(provider.key):
+                await self._send_text(
+                    event, f"{provider.display_name}：号池未启用。"
+                )
+                return
+            snapshot = self.account_pool.snapshot(provider.key, is_admin=True)
+            if not snapshot.accounts:
+                await self._send_text(
+                    event,
+                    presenter.format_check(
+                        snapshot,
+                        [],
+                        mask_ids=self._mask_account_ids(event),
+                    ),
+                )
+                return
+            if len(snapshot.accounts) > 3:
+                await self._send_text(
+                    event,
+                    f"正在检测 {len(snapshot.accounts)} 个账号，请稍候…",
+                    markdown=False,
+                )
+            try:
+                outcomes = await self.account_pool.check_platform(provider.key)
+            except Exception as exc:
+                logger.warning(f"[号池] 检测失败 ({provider.key}): {safe_log(exc)}")
+                await self._send_text(event, f"检测失败：{safe_display(exc)}")
+                return
+            await self._send_text(
+                event,
+                presenter.format_check(
+                    snapshot,
+                    outcomes,
+                    mask_ids=self._mask_account_ids(event),
+                ),
+            )
+            return
+
+        if act in LOGIN_DISABLE_ACTIONS or act in LOGIN_ENABLE_ACTIONS:
+            if len(args) < 3:
+                await self._send_text(
+                    event,
+                    f"用法：/解析登录 {provider.display_name} "
+                    f"{'禁用' if act in LOGIN_DISABLE_ACTIONS else '启用'} 【序号或uid】",
+                )
+                return
+            if not self.account_pool.enabled(provider.key):
+                await self._send_text(
+                    event, f"{provider.display_name}：号池未启用。"
+                )
+                return
+            ok, message = self.account_pool.set_disabled(
+                provider.key,
+                args[2],
+                act in LOGIN_DISABLE_ACTIONS,
+                owner_id=owner_id,
+                is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
+            )
+            await self._send_text(event, message)
+            return
+
+        if act in LOGIN_BIND_ACTIONS:
+            if not self._can_bind(event):
+                await self._send_text(
+                    event,
+                    "当前配置不允许你绑定账号。\n\n"
+                    "> 请联系管理员或检查 account_pool.bind_permission。",
+                )
+                return
+            if not is_admin and not self.account_pool.enabled(provider.key):
+                await self._send_text(
+                    event, "号池未启用，仅管理员可修改默认登录凭证。"
+                )
+                return
+            if not self._bind_private_allowed(event):
+                await self._send_text(event, "请私聊机器人绑定账号。")
+                return
+        elif not is_admin:
+            await self._send_text(
+                event,
+                "无权限执行该操作。\n\n"
+                f"> 查看自己的账号：/解析登录 {provider.display_name} 账号",
+            )
             return
 
         try:
-            async for item in provider.run(action, args[2:]):
+            async for item in provider.run(action, args[2:], owner_id=owner_id):
                 if isinstance(item, LoginQRCode):
                     yield event.chain_result([Image.fromBytes(item.data)])
                 else:
-                    yield event.plain_result(item)
+                    await self._send_text(
+                        event, safe_display(item, limit=MAX_MESSAGE_CHARS)
+                    )
         except Exception as e:
-            logger.warning(f"[解析登录] {provider.display_name}登录失败: {e!r}")
-            yield event.plain_result(f"{provider.display_name}登录失败：{e}")
+            logger.warning(f"[解析登录] {provider.display_name}登录失败: {safe_log(e)}")
+            await self._send_text(
+                event, f"{provider.display_name}登录失败：{safe_display(e)}"
+            )
 
     async def parse_url(self, url: str, user_id: str | None = None):
         """供其他插件调用的公开解析 API：传入 URL 解析并返回 ParseResult 对象
@@ -980,7 +1431,13 @@ class ParserPlugin(Star):
                 parser = self.parser_map[kw]
                 if user_id:
                     return await self._parse_with_preferences(parser, kw, m, user_id)
-                return await parser.parse(kw, m)
+
+                async def factory():
+                    return await parser.parse(kw, m)
+
+                return await self._parse_with_account(
+                    parser, factory, parser.required_capabilities()
+                )
         raise ValueError(f"未匹配到支持的解析器: {url}")
 
     async def parse_and_send(self, event: AstrMessageEvent, url: str) -> bool:
@@ -1000,5 +1457,5 @@ class ParserPlugin(Star):
             await self.parse_and_send(event, url)
             return "链接解析成功并已发送"
         except Exception as e:
-            logger.error(f"[LLM Tool] 解析链接失败: {url}, error: {e}")
+            logger.error(f"[LLM Tool] 解析链接失败: {safe_log(url)}, error: {e}")
             return f"解析链接失败: {e}"
