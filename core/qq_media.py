@@ -14,6 +14,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from .privacy import safe_log
 from .qq_api import make_route
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -96,7 +97,7 @@ class QQMediaUploader:
                 },
             )
         except Exception as exc:
-            logger.warning(f"[qqofficial] 素材预上传失败: {exc}")
+            logger.warning(f"[qqofficial] 素材预上传失败: {safe_log(exc)}")
             return None
 
         if not isinstance(prepare, dict):
@@ -118,7 +119,7 @@ class QQMediaUploader:
                     return None
                 etag = (resp.headers.get("ETag") or "").strip('"') or digest
         except Exception as exc:
-            logger.warning(f"[qqofficial] 素材直传异常: {exc}")
+            logger.warning(f"[qqofficial] 素材直传异常: {safe_log(exc)}")
             return None
 
         try:
@@ -127,7 +128,7 @@ class QQMediaUploader:
                 json={"upload_id": upload_id, "md5": etag},
             )
         except Exception as exc:
-            logger.warning(f"[qqofficial] 素材完成上传失败: {exc}")
+            logger.warning(f"[qqofficial] 素材完成上传失败: {safe_log(exc)}")
             return None
 
         if not isinstance(complete, dict):

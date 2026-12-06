@@ -10,6 +10,7 @@ from curl_cffi.requests import AsyncSession
 from astrbot.api import logger
 
 from ...config import PluginConfig
+from ...privacy import safe_log
 
 QR_GENERATE_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 QR_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
@@ -91,7 +92,7 @@ class BilibiliLogin:
         try:
             credential = Credential.from_cookies(cookies)
         except Exception as exc:
-            logger.debug(f"[B站] 构造凭证失败: {exc!r}")
+            logger.debug(f"[B站] 构造凭证失败: {safe_log(exc)}")
             return None
         return credential if credential.has_sessdata() else None
 
@@ -107,7 +108,7 @@ class BilibiliLogin:
         try:
             info = await getter(credential)
         except Exception as exc:
-            logger.debug(f"[B站] 获取账号信息失败: {exc!r}")
+            logger.debug(f"[B站] 获取账号信息失败: {safe_log(exc)}")
             return {}
         return info if isinstance(info, dict) else {}
 
@@ -285,7 +286,9 @@ class BilibiliLogin:
                 try:
                     await self._credential.refresh()
                 except Exception as e:
-                    logger.warning(f"哔哩哔哩凭证刷新失败, 继续使用当前凭证: {e!r}")
+                    logger.warning(
+                        f"哔哩哔哩凭证刷新失败, 继续使用当前凭证: {safe_log(e)}"
+                    )
                 else:
                     logger.info(f"哔哩哔哩凭证刷新成功, 保存到 {self.credential_file}")
                     await asyncio.to_thread(self._save_credential)

@@ -28,7 +28,7 @@ class AccountRecord:
 
     id: str
     platform: str
-    secret: dict[str, str] = field(default_factory=dict)
+    secret: dict[str, str] = field(default_factory=dict, repr=False)
     uid: str = ""
     nickname: str = ""
     owner_id: str = ""

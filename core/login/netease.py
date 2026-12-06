@@ -14,6 +14,7 @@ from ..parsers.ncm_login import (
     QR_STATUS_SCANNED,
     QR_STATUS_SUCCESS,
 )
+from ..privacy import mask_account_id, safe_display, safe_log
 from ..text import safe_inline
 from . import presenter
 from .base import LoginMessage, LoginProvider, LoginQRCode, LoginStatus
@@ -110,7 +111,7 @@ class NeteaseLoginProvider(LoginProvider):
         try:
             self._parser.reload_cookie()
         except Exception as e:
-            logger.warning(f"[NCM] 重载 Cookie 失败: {e!r}")
+            logger.warning(f"[NCM] 重载 Cookie 失败: {safe_log(e)}")
 
     async def status(self) -> LoginStatus:
         login = self._make_login()
@@ -123,7 +124,7 @@ class NeteaseLoginProvider(LoginProvider):
         try:
             data = await login.login_status()
         except Exception as e:
-            logger.warning(f"[NCM] 查询登录状态失败: {e!r}")
+            logger.warning(f"[NCM] 查询登录状态失败: {safe_log(e)}")
             return LoginStatus(
                 platform=self.key,
                 display_name=self.display_name,
@@ -247,7 +248,7 @@ class NeteaseLoginProvider(LoginProvider):
         try:
             key, png = await login.create_qr()
         except Exception as e:
-            yield f"获取网易云二维码失败：{e}"
+            yield f"获取网易云二维码失败：{safe_display(e)}"
             return
 
         yield LoginQRCode(png)
@@ -259,7 +260,7 @@ class NeteaseLoginProvider(LoginProvider):
             try:
                 code, _message = await login.check_qr(key)
             except Exception as e:
-                logger.warning(f"[NCM] 查询扫码状态失败: {e!r}")
+                logger.warning(f"[NCM] 查询扫码状态失败: {safe_log(e)}")
                 continue
 
             if code == QR_STATUS_SUCCESS:
@@ -320,10 +321,11 @@ class NeteaseLoginProvider(LoginProvider):
                 capabilities=capabilities,
             )
         except Exception as exc:
-            logger.warning(f"[NCM] 写入号池失败: {exc!r}")
-            return f"登录成功，但写入号池失败：{exc}"
+            logger.warning(f"[NCM] 写入号池失败: {safe_log(exc)}")
+            return f"登录成功，但写入号池失败：{safe_display(exc)}"
         action = "已加入号池" if created else "已更新号池账号"
-        return f"{action}：{safe_inline(saved.display_name)}"
+        label = saved.nickname or mask_account_id(saved.uid or saved.id)
+        return f"{action}：{safe_inline(label)}"
 
     def help_text(self) -> str:
         return (

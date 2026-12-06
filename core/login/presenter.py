@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from ..accounts.models import DISABLED, INVALID, AccountRecord
 from ..accounts.pool import CheckOutcome, PoolSnapshot
+from ..privacy import mask_account_id, mask_pii, redact_urls
 from ..text import clip_display, safe_inline
 from .base import LoginStatus
 
@@ -44,6 +45,11 @@ def _one_line(text: object | None) -> str:
     return safe_inline(" ".join(str(text or "").split()))
 
 
+def _safe_detail(text: object | None, limit: int) -> str:
+    value = redact_urls(_one_line(text), limit=max(limit, 80))
+    return clip_display(mask_pii(value, None), limit)
+
+
 def _account_state(account: AccountRecord, now: float) -> tuple[str, str, str]:
     if account.status == INVALID:
         return "invalid", "🔴", "失效"
@@ -74,9 +80,16 @@ def _counts_line(counts: dict[str, int], *, include_zero: bool = False) -> str:
     return " ｜ ".join(parts) or "🟢 可用 0"
 
 
-def _identity(account: AccountRecord) -> str:
-    name = clip_display(_one_line(account.display_name), _MAX_NAME_WIDTH)
-    uid = clip_display(_one_line(account.uid or account.id), _MAX_UID_WIDTH)
+def _identity(account: AccountRecord, *, mask_ids: bool = False) -> str:
+    uid_raw = str(account.uid or account.id or "")
+    name_raw = str(account.nickname or "")
+    if not name_raw:
+        name_raw = mask_account_id(uid_raw) if mask_ids else uid_raw
+    elif mask_ids and name_raw.isdigit():
+        name_raw = mask_account_id(name_raw)
+    uid = mask_account_id(uid_raw) if mask_ids else uid_raw
+    name = clip_display(_one_line(name_raw), _MAX_NAME_WIDTH)
+    uid = clip_display(_one_line(uid), _MAX_UID_WIDTH)
     if name == uid:
         return f"**{name}**"
     return f"**{name}**（{uid}）"
@@ -86,17 +99,32 @@ def _vip_mark(account: AccountRecord) -> str:
     return " 👑" if account.capabilities.get("vip") else ""
 
 
-def _account_line(index: int, account: AccountRecord, now: float) -> str:
+def _account_line(
+    index: int,
+    account: AccountRecord,
+    now: float,
+    *,
+    mask_ids: bool = False,
+) -> str:
     _, icon, label = _account_state(account, now)
     return (
-        f"{index}. {_identity(account)}{_vip_mark(account)}"
+        f"{index}. {_identity(account, mask_ids=mask_ids)}{_vip_mark(account)}"
         f" · {icon} {label} · ✓{account.success_count} ✗{account.fail_count}"
     )
 
 
-def _problem_line(index: int, account: AccountRecord, now: float) -> str:
+def _problem_line(
+    index: int,
+    account: AccountRecord,
+    now: float,
+    *,
+    mask_ids: bool = False,
+) -> str:
     _, icon, label = _account_state(account, now)
-    return f"- {_identity(account)}{_vip_mark(account)} · {icon} {label}"
+    return (
+        f"- {_identity(account, mask_ids=mask_ids)}{_vip_mark(account)}"
+        f" · {icon} {label}"
+    )
 
 
 def _page_command(command: str, page: int) -> str:
@@ -111,6 +139,7 @@ def format_pool(
     level: int = 2,
     command: str | None = None,
     now: float | None = None,
+    mask_ids: bool = False,
 ) -> str:
     """渲染一个平台的账号池列表。"""
     heading = "#" * max(1, level)
@@ -144,7 +173,7 @@ def format_pool(
         lines.extend(["", "> 仅显示你绑定的账号。"])
     lines.append("")
     lines.extend(
-        _account_line(start + offset, account, now)
+        _account_line(start + offset, account, now, mask_ids=mask_ids)
         for offset, account in enumerate(visible, start=1)
     )
 
@@ -173,6 +202,7 @@ def format_pool_all(
     page: int = 1,
     page_size: int = PAGE_SIZE,
     now: float | None = None,
+    mask_ids: bool = False,
 ) -> str:
     """渲染所有已启用平台的账号池总览。"""
     enabled = [snapshot for snapshot in snapshots if snapshot.enabled]
@@ -182,7 +212,14 @@ def format_pool_all(
             "> 管理员可在配置 → 账号池中开启。"
         )
     sections = [
-        format_pool(snapshot, page=page, page_size=page_size, level=3, now=now)
+        format_pool(
+            snapshot,
+            page=page,
+            page_size=page_size,
+            level=3,
+            now=now,
+            mask_ids=mask_ids,
+        )
         for snapshot in enabled
     ]
     return "## 账号池\n\n" + "\n\n".join(sections)
@@ -193,6 +230,7 @@ def format_status(
     *,
     is_admin: bool,
     now: float | None = None,
+    mask_ids: bool = False,
 ) -> str:
     """渲染登录与号池总览，只展开异常账号。"""
     if not sections:
@@ -211,12 +249,12 @@ def format_status(
         lines.extend(["", f"### {section.display}"])
 
         if section.login is not None:
-            detail = clip_display(_one_line(section.login.detail), 60)
+            detail = _safe_detail(section.login.detail, 60)
             if section.login.logged_in:
-                account = clip_display(
-                    _one_line(section.login.account or "未知账号"),
-                    _MAX_NAME_WIDTH,
-                )
+                account_text = _one_line(section.login.account or "未知账号")
+                if mask_ids and account_text.isdigit():
+                    account_text = mask_account_id(account_text)
+                account = clip_display(account_text, _MAX_NAME_WIDTH)
                 lines.append(f"默认凭证：已登录（{account}）{detail}")
             else:
                 lines.append(f"默认凭证：未登录{detail}")
@@ -249,7 +287,7 @@ def format_status(
         if problems:
             lines.append("")
         for index, account in problems[:_MAX_STATUS_PROBLEMS]:
-            lines.append(_problem_line(index, account, now))
+            lines.append(_problem_line(index, account, now, mask_ids=mask_ids))
         if len(problems) > _MAX_STATUS_PROBLEMS:
             lines.append(
                 f"- …另有 {len(problems) - _MAX_STATUS_PROBLEMS} 个异常账号"
@@ -265,6 +303,7 @@ def format_check(
     outcomes: list[CheckOutcome],
     *,
     now: float | None = None,
+    mask_ids: bool = False,
 ) -> str:
     """渲染一次账号检测结果，只展开失效 / 无法判断的账号。"""
     display = snapshot.display
@@ -310,8 +349,8 @@ def format_check(
                 if outcome.state == "invalid"
                 else ("🟠", "未知")
             )
-            reason = clip_display(_one_line(outcome.reason), _MAX_REASON_WIDTH)
-            line = f"- {_identity(outcome.account)} · {icon} {label}"
+            reason = _safe_detail(outcome.reason, _MAX_REASON_WIDTH)
+            line = f"- {_identity(outcome.account, mask_ids=mask_ids)} · {icon} {label}"
             if reason:
                 line += f" · {reason}"
             lines.append(line)

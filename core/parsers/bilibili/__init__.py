@@ -15,6 +15,7 @@ from ...accounts import current_account
 from ...config import PluginConfig
 from ...data import ImageContent, MediaContent, Platform, QualityOption, SendGroup
 from ...exception import DownloadException, DurationLimitException
+from ...privacy import safe_log
 from ..base import (
     BaseParser,
     Downloader,
@@ -456,7 +457,7 @@ class BilibiliParser(BaseParser):
             raise ParseException("获取图文动态信息失败")
         # 转换为结构体
         opus_data = convert(opus_info, OpusItem)
-        logger.debug(f"opus_data: {opus_data}")
+        logger.debug(f"opus_data: {safe_log(opus_data, limit=300)}")
         author = self.create_author(*opus_data.name_avatar)
         # 按顺序处理图文内容（参考 parse_read 的逻辑）
         contents: list[MediaContent] = []

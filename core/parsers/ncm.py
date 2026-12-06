@@ -21,6 +21,7 @@ from ..accounts import current_account
 from ..config import PluginConfig
 from ..data import Platform, QualityOption
 from ..download import Downloader
+from ..privacy import safe_log
 from ..utils import safe_unlink
 from .base import BaseParser, QualityRequest, get_quality_request, handle
 from .ncm_login import NCM_DOMAIN, QUALITY_LABELS, NCMLogin
@@ -114,7 +115,7 @@ class NCMParser(BaseParser):
             if lease.released:
                 lease.persist()
         except Exception as exc:
-            logger.debug(f"[NCM] 同步账号 Cookie 失败: {exc!r}")
+            logger.debug(f"[NCM] 同步账号 Cookie 失败: {safe_log(exc)}")
 
     @handle("163cn.tv", r"163cn\.tv/(?P<short_key>\w+)")
     async def _parse_short(self, searched: Match[str]):
@@ -137,7 +138,7 @@ class NCMParser(BaseParser):
             if resp.status >= 400:
                 raise ClientError(f"[NCM] 获取歌曲信息失败 HTTP {resp.status}")
             detail_json = await resp.json(content_type=None)
-            logger.debug(f"[NCM] 歌曲信息: {detail_json}")
+            logger.debug(f"[NCM] 歌曲信息: {safe_log(detail_json, limit=300)}")
 
         songs = detail_json.get("songs") or []
         if not songs:
@@ -297,7 +298,7 @@ class NCMParser(BaseParser):
                 {"id": song_id, "lv": -1, "kv": -1, "tv": -1},
             )
         except Exception as exc:
-            logger.debug(f"[NCM] 获取歌词失败: {exc!r}")
+            logger.debug(f"[NCM] 获取歌词失败: {safe_log(exc)}")
             return ""
         finally:
             self._sync_lease_jar(jar)
@@ -400,7 +401,8 @@ class NCMParser(BaseParser):
             actual = str(item.get("level") or level)
             logger.debug(
                 f"[NCM] 请求音质 {QUALITY_LABELS.get(level, level)} -> "
-                f"实际 {actual}, type={item.get('type')}, url={url[:80]}"
+                f"实际 {actual}, type={item.get('type')}, "
+                f"url={safe_log(url, limit=100)}"
             )
             return item
 
@@ -425,7 +427,7 @@ class NCMParser(BaseParser):
         try:
             ok, message = await login.refresh(force=True)
         except Exception as e:
-            logger.warning(f"[NCM] 刷新登录状态失败: {e!r}")
+            logger.warning(f"[NCM] 刷新登录状态失败: {safe_log(e)}")
             return False
         if ok:
             self._sync_lease_jar(login.jar)
@@ -470,7 +472,9 @@ class NCMParser(BaseParser):
     async def _parse_private_outer(self, searched: Match[str]):
         # 整条原始 URL 就是直链
         private_url = searched.group(0)
-        logger.debug(f"[NCM] 私人直链: {private_url}")
+        logger.debug(
+            f"[NCM] 私人直链: {safe_log(private_url, keep_path=False)}"
+        )
         audio = self.create_audio_content(private_url)
         return self.result(
             title="网易云音乐（私人直链）",

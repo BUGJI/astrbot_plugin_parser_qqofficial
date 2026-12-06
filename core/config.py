@@ -368,12 +368,38 @@ class AccountPoolConfig(ConfigNode):
     bind_private_only: bool
 
 
+class PrivacyConfig(ConfigNode):
+    enabled: bool
+    group_only: bool
+    mask_phone: bool
+    mask_email: bool
+    mask_id_card: bool
+    mask_qq: bool
+    mask_wechat: bool
+    mask_account_ids: bool
+    redact_logs: bool
+
+
+_PRIVACY_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "group_only": True,
+    "mask_phone": True,
+    "mask_email": True,
+    "mask_id_card": True,
+    "mask_qq": True,
+    "mask_wechat": True,
+    "mask_account_ids": True,
+    "redact_logs": True,
+}
+
+
 class PluginConfig(ConfigNode):
     basic: BasicConfig
     media: MediaConfig
     qq_send: QQSendConfig
     network: NetworkConfig
     account_pool: AccountPoolConfig
+    privacy: PrivacyConfig
     parsers_template: list[dict[str, Any]]
 
     _plugin_name = _PLUGIN_NAME
@@ -397,6 +423,7 @@ class PluginConfig(ConfigNode):
         super().__setattr__(key, value)
 
     def __init__(self, config: AstrBotConfig, context: Context):
+        changed = self._ensure_privacy_defaults(config)
         super().__init__(config)
         self.context = context
         self.admins_id = self.context.get_config().get("admins_id", [])
@@ -432,6 +459,27 @@ class PluginConfig(ConfigNode):
             self.save_config()
 
         self.parser = ParserConfig(self.parsers_template)
+
+        from .privacy import configure_log_redaction
+
+        configure_log_redaction(bool(self.privacy.redact_logs))
+        if changed:
+            self.save_config()
+
+    @staticmethod
+    def _ensure_privacy_defaults(config: MutableMapping[str, Any]) -> bool:
+        """为旧配置补上 privacy 分组，避免升级后读取不到新字段。"""
+        group = config.get("privacy")
+        if not isinstance(group, MutableMapping):
+            config["privacy"] = dict(_PRIVACY_DEFAULTS)
+            return True
+
+        changed = False
+        for key, value in _PRIVACY_DEFAULTS.items():
+            if key not in group:
+                group[key] = value
+                changed = True
+        return changed
 
     @staticmethod
     def load_parser_template(file: Path) -> list[dict[str, Any]]:

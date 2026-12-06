@@ -7,6 +7,7 @@ from astrbot.api import logger
 
 from ..cookie import CookieJar
 from ..parsers.ncm_login import NCM_DOMAIN, NCMLogin
+from ..privacy import safe_log
 from .errors import is_auth_error
 
 if TYPE_CHECKING:
@@ -37,7 +38,7 @@ async def probe_account(
         if platform == "ncm":
             return await _probe_ncm(config, secret)
     except Exception as exc:
-        logger.debug(f"[号池] 健康检查异常 ({platform}): {exc!r}")
+        logger.debug(f"[号池] 健康检查异常 ({platform}): {safe_log(exc)}")
     return None
 
 
@@ -63,7 +64,7 @@ async def _probe_bilibili(
         try:
             await credential.refresh()
         except Exception as exc:
-            logger.debug(f"[号池] B站凭证刷新失败: {exc!r}")
+            logger.debug(f"[号池] B站凭证刷新失败: {safe_log(exc)}")
 
     try:
         from bilibili_api import user

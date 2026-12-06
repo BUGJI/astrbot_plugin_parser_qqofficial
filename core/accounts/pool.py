@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from astrbot.api import logger
 
 from ..cookie import CookieJar
+from ..privacy import mask_account_id, safe_log
 from ..text import safe_inline
 from .errors import AccountConflict, NoAvailableAccount
 from .models import (
@@ -28,6 +29,15 @@ if TYPE_CHECKING:
 
 _LEASE_WAIT_SECONDS = 3.0
 _PLATFORM_NAMES = {"bilibili": "B站", "ncm": "网易云"}
+
+
+def _account_label(account: AccountRecord, *, mask_ids: bool = True) -> str:
+    """日志/命令里的账号名：优先昵称，没有昵称时对 UID 打码。"""
+    name = str(account.nickname or "")
+    if name:
+        return mask_account_id(name) if (mask_ids and name.isdigit()) else name
+    ident = str(account.uid or account.id or "")
+    return mask_account_id(ident) if mask_ids else ident
 
 
 @dataclass(slots=True)
@@ -339,7 +349,7 @@ class AccountPool:
                     self.save(account)
                 except Exception as exc:
                     logger.warning(
-                        f"[号池] 保存账号失败 {account.display_name}: {exc!r}"
+                        f"[号池] 保存账号失败 {_account_label(account)}: {safe_log(exc)}"
                     )
             self._cond.notify_all()
 
@@ -374,7 +384,7 @@ class AccountPool:
         self, account: AccountRecord, requested: str, actual: str
     ) -> None:
         logger.info(
-            f"[号池][{self.platform}] 账号 {account.display_name} "
+            f"[号池][{self.platform}] 账号 {_account_label(account)} "
             f"请求 {requested}，实际 {actual}，已静默降级"
         )
 
@@ -436,7 +446,7 @@ class AccountPoolManager:
             elif platform == "ncm":
                 self._migrate_ncm_legacy(pool)
         except Exception as exc:
-            logger.warning(f"[号池] 迁移旧账号失败 ({platform}): {exc!r}")
+            logger.warning(f"[号池] 迁移旧账号失败 ({platform}): {safe_log(exc)}")
         finally:
             self._write_migration_marker(marker)
 
@@ -446,7 +456,7 @@ class AccountPoolManager:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text("1\n", encoding="utf-8")
         except Exception as exc:
-            logger.debug(f"[号池] 写入迁移标记失败: {exc!r}")
+            logger.debug(f"[号池] 写入迁移标记失败: {safe_log(exc)}")
 
     def _migrate_bilibili_legacy(self, pool: AccountPool) -> None:
         secret: dict[str, str] = {}
@@ -531,7 +541,7 @@ class AccountPoolManager:
                 try:
                     await task
                 except Exception as exc:
-                    logger.warning(f"[号池] 健康检查任务异常退出: {exc!r}")
+                    logger.warning(f"[号池] 健康检查任务异常退出: {safe_log(exc)}")
 
     async def _health_loop(self, interval: int) -> None:
         await asyncio.sleep(60)
@@ -544,14 +554,14 @@ class AccountPoolManager:
                 try:
                     outcomes = await self.check_platform(platform)
                     summary = " | ".join(
-                        f"{item.account.display_name}={item.label}"
+                        f"{_account_label(item.account)}={item.label}"
                         for item in outcomes
                         if item.state != "disabled"
                     )
                     if summary:
                         logger.info(f"[号池] 健康检查: {summary}")
                 except Exception as exc:
-                    logger.warning(f"[号池] 健康检查失败 ({platform}): {exc!r}")
+                    logger.warning(f"[号池] 健康检查失败 ({platform}): {safe_log(exc)}")
                 await asyncio.sleep(2)
             await asyncio.sleep(interval + random.uniform(0, 60))
 
@@ -647,6 +657,7 @@ class AccountPoolManager:
         *,
         owner_id: str | None = None,
         is_admin: bool = False,
+        mask_ids: bool = False,
     ) -> tuple[bool, str]:
         pool = self.get_pool(platform)
         account = pool.find_account(token, owner_id=None if is_admin else owner_id)
@@ -655,7 +666,8 @@ class AccountPoolManager:
         if not is_admin and account.owner_id != (owner_id or ""):
             return False, "只能管理自己绑定的账号"
         pool.remove(account)
-        return True, f"已删除账号 {safe_inline(account.display_name)}"
+        label = _account_label(account, mask_ids=mask_ids)
+        return True, f"已删除账号 {safe_inline(label)}"
 
     def set_disabled(
         self,
@@ -665,6 +677,7 @@ class AccountPoolManager:
         *,
         owner_id: str | None = None,
         is_admin: bool = False,
+        mask_ids: bool = False,
     ) -> tuple[bool, str]:
         pool = self.get_pool(platform)
         account = pool.find_account(token, owner_id=None if is_admin else owner_id)
@@ -673,9 +686,10 @@ class AccountPoolManager:
         if not is_admin and account.owner_id != (owner_id or ""):
             return False, "只能管理自己绑定的账号"
         pool.set_disabled(account, disabled)
+        label = _account_label(account, mask_ids=mask_ids)
         return True, (
             f"{'已禁用' if disabled else '已启用'}账号 "
-            f"{safe_inline(account.display_name)}"
+            f"{safe_inline(label)}"
         )
 
     async def check_platform(self, platform: str) -> list[CheckOutcome]:
@@ -695,7 +709,7 @@ class AccountPoolManager:
                 result = await probe_account(self.cfg, platform, account.secret)
             except Exception as exc:
                 logger.debug(
-                    f"[号池] 检测异常 ({platform}/{account.display_name}): {exc!r}"
+                    f"[号池] 检测异常 ({platform}/{_account_label(account)}): {safe_log(exc)}"
                 )
                 result = None
 

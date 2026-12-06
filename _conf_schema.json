@@ -430,6 +430,68 @@
             }
         }
     },
+    "privacy": {
+        "description": "群聊脱敏",
+        "hint": "正文与号池 UID 按群聊/私聊区分；日志脱敏对整个插件生效。解析用的公开链接、媒体直链和按钮回调保持原样。",
+        "type": "object",
+        "collapsed": false,
+        "items": {
+            "enabled": {
+                "description": "启用群聊脱敏",
+                "hint": "关闭后正文 PII 和号池 UID 都不再打码。",
+                "type": "bool",
+                "default": true
+            },
+            "group_only": {
+                "description": "仅群聊生效",
+                "hint": "开启后私聊保持原样；关闭后私聊正文也会打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_phone": {
+                "description": "手机号打码",
+                "hint": "把 13812345678 显示为 138****5678。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_email": {
+                "description": "邮箱打码",
+                "hint": "把 abcdef@example.com 显示为 ab***@example.com。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_id_card": {
+                "description": "身份证打码",
+                "hint": "仅对校验位正确的 18 位身份证号做中段打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_qq": {
+                "description": "QQ 号打码",
+                "hint": "仅在号码前带 QQ / 扣扣 / 企鹅 等关键词时打码，避免误伤普通数字。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_wechat": {
+                "description": "微信号打码",
+                "hint": "仅在号码前带 微信 / wechat / vx 等关键词时打码。",
+                "type": "bool",
+                "default": true
+            },
+            "mask_account_ids": {
+                "description": "号池 UID 打码",
+                "hint": "群聊里把账号 UID 显示为 123***890；昵称保留，私聊可看完整。",
+                "type": "bool",
+                "default": true
+            },
+            "redact_logs": {
+                "description": "日志脱敏",
+                "hint": "日志里的 URL query 只保留参数名、值打码，token/cookie 等键值也会打码。",
+                "type": "bool",
+                "default": true
+            }
+        }
+    },
     "parsers_template": {
         "description": "解析器",
         "type": "template_list",

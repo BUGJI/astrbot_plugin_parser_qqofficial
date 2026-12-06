@@ -45,7 +45,8 @@ from .core.preferences import (
     PreferenceStore,
     resolve_preference,
 )
-from .core.qq_api import QQActor
+from .core.privacy import account_ids_for_scene, safe_display, safe_log
+from .core.qq_api import QQActor, get_scene
 from .core.quality import QualityMenuRegistry
 from .core.render import Renderer
 from .core.sender import MessageSender
@@ -260,7 +261,7 @@ class ParserPlugin(Star):
         is_card = str(raw_type) == "3" or "卡片消息" in combined_text
         card_url = extract_card_url(combined_text, raw_data) if is_card else None
         if card_url:
-            logger.debug(f"解析卡片链接: {card_url}")
+            logger.debug(f"解析卡片链接: {safe_log(card_url)}")
             text = card_url
         else:
             # 兼容 Json 卡片组件（部分平台）
@@ -268,7 +269,7 @@ class ParserPlugin(Star):
             for seg in chain:
                 if isinstance(seg, Json):
                     json_url = extract_json_url(seg.data)
-                    logger.debug(f"解析Json组件: {json_url}")
+                    logger.debug(f"解析Json组件: {safe_log(json_url)}")
                     if json_url:
                         break
             text = json_url or combined_text
@@ -307,12 +308,12 @@ class ParserPlugin(Star):
                 break
         if searched is None:
             return
-        logger.debug(f"匹配结果: {keyword}, {searched}")
+        logger.debug(f"匹配结果: {keyword}, {safe_log(searched)}")
 
         # 基于link防抖
         link = searched.group(0)
         if self.debouncer.hit_link(umo, link):
-            logger.warning(f"[链接防抖] 链接 {link} 在防抖时间内，跳过解析")
+            logger.warning(f"[链接防抖] 链接 {safe_log(link)} 在防抖时间内，跳过解析")
             return
 
         # 解析（注入用户偏好：用户设置优先于平台全局配置）
@@ -354,7 +355,9 @@ class ParserPlugin(Star):
         try:
             result = await self.parse_url(url, user_id=self._pref_user_id(event))
         except Exception as e:
-            logger.warning(f"[按钮] 重新解析失败: {url}, error: {e}")
+            logger.warning(
+                f"[按钮] 重新解析失败: {safe_log(url)}, error: {safe_log(e)}"
+            )
             return
 
         await self.sender.send_parse_result(event, result)
@@ -525,7 +528,10 @@ class ParserPlugin(Star):
             result = await self._parse_with_account(parser, factory, capability)
         except Exception as e:
             self.menu_registry.release_action(key)
-            logger.warning(f"[画质菜单] 重新解析失败: {url}, quality={quality}, {e!r}")
+            logger.warning(
+                f"[画质菜单] 重新解析失败: {safe_log(url)}, "
+                f"quality={quality}, {safe_log(e)}"
+            )
             await event.send(event.plain_result(f"切换失败：{e}"))
             return
 
@@ -632,7 +638,7 @@ class ParserPlugin(Star):
         try:
             page = await self._menu_route(event, data)
         except Exception as e:
-            logger.warning(f"[菜单] 处理点击失败: {e!r}")
+            logger.warning(f"[菜单] 处理点击失败: {safe_log(e)}")
             self.menu_store.release_action(key)
             await event.send(event.plain_result("菜单处理失败，请重试"))
             return
@@ -753,7 +759,7 @@ class ParserPlugin(Star):
         try:
             await self.put_kv_data(key, enabled)
         except Exception as e:
-            logger.warning(f"[菜单] 保存画质菜单开关失败: {e!r}")
+            logger.warning(f"[菜单] 保存画质菜单开关失败: {safe_log(e)}")
             await event.send(event.plain_result("保存画质菜单开关失败"))
             return
         self._quality_pref_cache[key] = enabled
@@ -837,7 +843,7 @@ class ParserPlugin(Star):
                     raise
                 logger.warning(
                     f"[号池][{platform}] 账号失效，换号重试 "
-                    f"({attempt + 1}/{retries}): {exc!r}"
+                    f"({attempt + 1}/{retries}): {safe_log(exc)}"
                 )
         if last_error is not None:
             raise last_error
@@ -1036,6 +1042,16 @@ class ParserPlugin(Star):
             sender = ""
         return sender or str(event.unified_msg_origin)
 
+    def _mask_account_ids(self, event: AstrMessageEvent) -> bool:
+        privacy = getattr(self.cfg, "privacy", None)
+        scene = get_scene(event)
+        if not scene:
+            try:
+                scene = "c2c" if event.is_private_chat() else "group"
+            except Exception:
+                pass
+        return account_ids_for_scene(privacy, scene)
+
     def _can_bind(self, event: AstrMessageEvent) -> bool:
         if self._is_admin(event):
             return True
@@ -1137,7 +1153,12 @@ class ParserPlugin(Star):
                     presenter.StatusSection(snapshot.display, None, snapshot)
                 )
         await self._send_text(
-            event, presenter.format_status(sections, is_admin=is_admin)
+            event,
+            presenter.format_status(
+                sections,
+                is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
+            ),
         )
 
     async def _send_login_pool(
@@ -1165,7 +1186,12 @@ class ParserPlugin(Star):
                 is_admin=is_admin,
             )
             await self._send_text(
-                event, presenter.format_pool(snapshot, page=page)
+                event,
+                presenter.format_pool(
+                    snapshot,
+                    page=page,
+                    mask_ids=self._mask_account_ids(event),
+                ),
             )
             return
 
@@ -1174,7 +1200,12 @@ class ParserPlugin(Star):
             is_admin=is_admin,
         )
         await self._send_text(
-            event, presenter.format_pool_all(snapshots, page=page)
+            event,
+            presenter.format_pool_all(
+                snapshots,
+                page=page,
+                mask_ids=self._mask_account_ids(event),
+            ),
         )
 
     @filter.command(LOGIN_COMMAND)
@@ -1248,7 +1279,12 @@ class ParserPlugin(Star):
                 is_admin=is_admin,
             )
             await self._send_text(
-                event, presenter.format_pool(snapshot, page=page)
+                event,
+                presenter.format_pool(
+                    snapshot,
+                    page=page,
+                    mask_ids=self._mask_account_ids(event),
+                ),
             )
             return
 
@@ -1265,7 +1301,11 @@ class ParserPlugin(Star):
                 )
                 return
             ok, message = self.account_pool.remove_account(
-                provider.key, args[2], owner_id=owner_id, is_admin=is_admin
+                provider.key,
+                args[2],
+                owner_id=owner_id,
+                is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
             )
             if ok:
                 snapshot = self.account_pool.snapshot(
@@ -1289,7 +1329,12 @@ class ParserPlugin(Star):
             snapshot = self.account_pool.snapshot(provider.key, is_admin=True)
             if not snapshot.accounts:
                 await self._send_text(
-                    event, presenter.format_check(snapshot, [])
+                    event,
+                    presenter.format_check(
+                        snapshot,
+                        [],
+                        mask_ids=self._mask_account_ids(event),
+                    ),
                 )
                 return
             if len(snapshot.accounts) > 3:
@@ -1301,11 +1346,16 @@ class ParserPlugin(Star):
             try:
                 outcomes = await self.account_pool.check_platform(provider.key)
             except Exception as exc:
-                logger.warning(f"[号池] 检测失败 ({provider.key}): {exc!r}")
-                await self._send_text(event, f"检测失败：{exc}")
+                logger.warning(f"[号池] 检测失败 ({provider.key}): {safe_log(exc)}")
+                await self._send_text(event, f"检测失败：{safe_display(exc)}")
                 return
             await self._send_text(
-                event, presenter.format_check(snapshot, outcomes)
+                event,
+                presenter.format_check(
+                    snapshot,
+                    outcomes,
+                    mask_ids=self._mask_account_ids(event),
+                ),
             )
             return
 
@@ -1328,6 +1378,7 @@ class ParserPlugin(Star):
                 act in LOGIN_DISABLE_ACTIONS,
                 owner_id=owner_id,
                 is_admin=is_admin,
+                mask_ids=self._mask_account_ids(event),
             )
             await self._send_text(event, message)
             return
@@ -1361,11 +1412,13 @@ class ParserPlugin(Star):
                 if isinstance(item, LoginQRCode):
                     yield event.chain_result([Image.fromBytes(item.data)])
                 else:
-                    await self._send_text(event, item)
+                    await self._send_text(
+                        event, safe_display(item, limit=MAX_MESSAGE_CHARS)
+                    )
         except Exception as e:
-            logger.warning(f"[解析登录] {provider.display_name}登录失败: {e!r}")
+            logger.warning(f"[解析登录] {provider.display_name}登录失败: {safe_log(e)}")
             await self._send_text(
-                event, f"{provider.display_name}登录失败：{e}"
+                event, f"{provider.display_name}登录失败：{safe_display(e)}"
             )
 
     async def parse_url(self, url: str, user_id: str | None = None):
@@ -1404,5 +1457,5 @@ class ParserPlugin(Star):
             await self.parse_and_send(event, url)
             return "链接解析成功并已发送"
         except Exception as e:
-            logger.error(f"[LLM Tool] 解析链接失败: {url}, error: {e}")
+            logger.error(f"[LLM Tool] 解析链接失败: {safe_log(url)}, error: {e}")
             return f"解析链接失败: {e}"

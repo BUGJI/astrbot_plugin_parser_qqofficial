@@ -9,6 +9,7 @@ from aiohttp import ClientError
 from astrbot.api import logger
 
 from ...config import PluginConfig
+from ...privacy import safe_log
 from ..base import (
     BaseParser,
     Downloader,
@@ -98,12 +99,14 @@ class DouyinParser(BaseParser):
 
         await self.ensure_ttwid()
         share_url = self._build_iesdouyin_url(ty, vid)
-        logger.debug(f"[抖音] 使用 canonical share 页解析: {share_url}")
+        logger.debug(f"[抖音] 使用 canonical share 页解析: {safe_log(share_url)}")
 
         try:
             return await self.parse_video(share_url)
         except ParseException as e:
-            logger.warning(f"[抖音] canonical share 页解析失败 {share_url}, 错误: {e}")
+            logger.warning(
+                f"[抖音] canonical share 页解析失败 {safe_log(share_url)}, 错误: {e}"
+            )
             raise ParseException("分享已删除或资源直链提取失败, 请稍后再试") from e
 
     @staticmethod
@@ -174,7 +177,7 @@ class DouyinParser(BaseParser):
 
     async def parse_with_redirect(self, url: str) -> "ParseResult":
         """先重定向再解析，并更新 cookies"""
-        logger.debug(f"[抖音] 短链重定向请求: {url}")
+        logger.debug(f"[抖音] 短链重定向请求: {safe_log(url)}")
         async with self.session.get(
             url, headers=self.ios_headers, allow_redirects=False
         ) as resp:
@@ -188,7 +191,7 @@ class DouyinParser(BaseParser):
             redirect_url = url
             if resp.status in (301, 302, 303, 307, 308):
                 redirect_url = resp.headers.get("Location", url)
-                logger.debug(f"[抖音] 重定向到: {redirect_url}")
+                logger.debug(f"[抖音] 重定向到: {safe_log(redirect_url)}")
 
         if redirect_url == url:
             raise ParseException(f"无法重定向 URL: {url}")
@@ -342,7 +345,7 @@ class DouyinParser(BaseParser):
             "aweme_ids": f"[{video_id}]",
             "request_source": "200",
         }
-        logger.debug(f"[抖音] 请求参数: {params}")
+        logger.debug(f"[抖音] 请求参数: {safe_log(params)}")
         async with self.session.get(
             url, params=params, headers=self.android_headers
         ) as resp:
@@ -361,7 +364,8 @@ class DouyinParser(BaseParser):
                 response_text, type=SlidesInfo
             ).aweme_details[0]
         logger.debug(
-            f"[抖音] 幻灯片解析成功 - 作者: {slides_data.name}, 描述: {slides_data.desc[:50]}..."
+            f"[抖音] 幻灯片解析成功 - 作者: {safe_log(slides_data.name, limit=40)}, "
+            f"描述: {safe_log(slides_data.desc, limit=60)}"
         )
         contents = []
 

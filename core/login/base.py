@@ -29,7 +29,12 @@ class LoginStatus:
     def render(self) -> str:
         if not self.logged_in:
             return f"{self.display_name}：未登录{self.detail}"
-        account = self.account or "未知账号"
+        account = str(self.account or "未知账号")
+        if account.isdigit():
+            if len(account) >= 9:
+                account = f"{account[:3]}***{account[-3:]}"
+            elif len(account) >= 5:
+                account = f"{account[:2]}***{account[-2:]}"
         return f"{self.display_name}：已登录（{account}）{self.detail}"
 
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from astrbot.api import logger
 
 from ..parsers.bilibili.login import BilibiliLogin
+from ..privacy import mask_account_id, safe_display, safe_log
 from ..text import safe_inline
 from .base import LoginMessage, LoginProvider, LoginQRCode, LoginStatus
 
@@ -48,7 +49,7 @@ class BilibiliLoginProvider(LoginProvider):
         try:
             credential = await self.login.credential
         except Exception as e:
-            logger.warning(f"[B站] 查询登录状态失败: {e!r}")
+            logger.warning(f"[B站] 查询登录状态失败: {safe_log(e)}")
             return LoginStatus(
                 platform=self.key,
                 display_name=self.display_name,
@@ -76,7 +77,7 @@ class BilibiliLoginProvider(LoginProvider):
         try:
             info = await self.login.fetch_self_info(credential)
         except Exception as e:
-            logger.debug(f"[B站] 获取账号信息失败: {e!r}")
+            logger.debug(f"[B站] 获取账号信息失败: {safe_log(e)}")
             return {}
         return info if isinstance(info, dict) else {}
 
@@ -107,7 +108,7 @@ class BilibiliLoginProvider(LoginProvider):
         try:
             png = await login.login_with_qrcode()
         except Exception as e:
-            yield f"获取B站二维码失败：{e}"
+            yield f"获取B站二维码失败：{safe_display(e)}"
             return
 
         yield LoginQRCode(png)
@@ -144,7 +145,7 @@ class BilibiliLoginProvider(LoginProvider):
                 if value
             }
         except Exception as exc:
-            logger.warning(f"[B站] 读取登录凭证失败: {exc!r}")
+            logger.warning(f"[B站] 读取登录凭证失败: {safe_log(exc)}")
             return "登录成功，但读取凭证失败，未写入号池"
 
         try:
@@ -157,10 +158,11 @@ class BilibiliLoginProvider(LoginProvider):
                 capabilities=capabilities,
             )
         except Exception as exc:
-            logger.warning(f"[B站] 写入号池失败: {exc!r}")
-            return f"登录成功，但写入号池失败：{exc}"
+            logger.warning(f"[B站] 写入号池失败: {safe_log(exc)}")
+            return f"登录成功，但写入号池失败：{safe_display(exc)}"
         action = "加入号池" if created else "已更新号池账号"
-        return f"{action}：{safe_inline(account.display_name)}"
+        label = account.nickname or mask_account_id(account.uid or account.id)
+        return f"{action}：{safe_inline(label)}"
 
     def help_text(self) -> str:
         return "**B站**\n\n- /解析登录 B站 扫码  扫码登录（同 添加）"

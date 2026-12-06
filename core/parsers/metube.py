@@ -15,6 +15,7 @@ from ..config import PluginConfig
 from ..data import QualityOption, VideoContent
 from ..download import Downloader
 from ..exception import DownloadException, SizeLimitException
+from ..privacy import safe_log
 from ..utils import generate_file_name, safe_unlink
 from .base import BaseParser, Platform, get_quality_request, handle
 
@@ -286,7 +287,7 @@ class MetubeParser(BaseParser):
             file_name = cache_name or generate_file_name(file_url, ".mp4")
             video_path = await self._fetch_file(file_url, file_name, deadline)
         except (DownloadException, ClientError, TimeoutError) as e:
-            logger.warning(f"[metube] 下载流程失败: {e} | {url}")
+            logger.warning(f"[metube] 下载流程失败: {e} | {safe_log(url)}")
             # 尽力取消 Metube 侧任务，避免孤儿下载：
             # - 条目已在队列/下载中 → 按条目 URL 取消（可终止下载进程）
             # - 仍在解析（条目未入队） → 按规范化 URL 预取消，
@@ -408,7 +409,9 @@ class MetubeParser(BaseParser):
             duration = float(raw.get("duration") or 0)
             if duration > self.cfg.max_duration:
                 reason = f"时长 {duration / 60:.1f} 分钟超限"
-                logger.info(f"[metube] 视频超限, 跳过 Metube 下载 | {reason} | {url}")
+                logger.info(
+                    f"[metube] 视频超限, 跳过 Metube 下载 | {reason} | {safe_log(url)}"
+                )
                 return self._reject_result(raw, reason)
 
             if not override:
@@ -437,7 +440,9 @@ class MetubeParser(BaseParser):
                     if chosen_est is not None
                     else "未知"
                 )
-                logger.info(f"[metube] 清晰度选择: {chosen} (预估 {est_mb}) | {url}")
+                logger.info(
+                    f"[metube] 清晰度选择: {chosen} (预估 {est_mb}) | {safe_log(url)}"
+                )
                 quality = chosen
 
         # 选定档位后再次检查缓存，避免重复提交 Metube 任务
