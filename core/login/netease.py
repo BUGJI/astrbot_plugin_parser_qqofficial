@@ -10,9 +10,11 @@ from ..cookie import CookieJar
 from ..parsers.ncm_login import (
     NCM_DOMAIN,
     NCMLogin,
+    QR_RISK_CONTROL_CODES,
     QR_STATUS_EXPIRED,
     QR_STATUS_SCANNED,
     QR_STATUS_SUCCESS,
+    QR_STATUS_WAITING,
 )
 from ..privacy import mask_account_id, safe_display, safe_log
 from ..text import safe_inline
@@ -255,13 +257,23 @@ class NeteaseLoginProvider(LoginProvider):
         yield "请使用网易云音乐 App 扫码登录（2 分钟内有效）"
 
         scanned = False
+        failures = 0
+        unknown = 0
         for _ in range(60):
             await asyncio.sleep(2)
             try:
-                code, _message = await login.check_qr(key)
+                code, message = await login.check_qr(key)
             except Exception as e:
+                failures += 1
                 logger.warning(f"[NCM] 查询扫码状态失败: {safe_log(e)}")
+                if failures >= 5:
+                    yield (
+                        f"查询网易云扫码状态连续失败：{safe_display(e)}\n"
+                        "> 已停止轮询，请稍后重新执行登录命令。"
+                    )
+                    return
                 continue
+            failures = 0
 
             if code == QR_STATUS_SUCCESS:
                 if not login.has_login():
@@ -276,9 +288,38 @@ class NeteaseLoginProvider(LoginProvider):
             if code == QR_STATUS_EXPIRED:
                 yield "二维码已过期，请重新执行登录命令"
                 return
-            if code == QR_STATUS_SCANNED and not scanned:
-                scanned = True
-                yield "已扫码，请在手机上确认登录"
+            if code == QR_STATUS_SCANNED:
+                if not scanned:
+                    scanned = True
+                    yield "已扫码，请在手机上确认登录"
+                unknown = 0
+                continue
+            if code == QR_STATUS_WAITING:
+                unknown = 0
+                continue
+            if code in QR_RISK_CONTROL_CODES:
+                reason = safe_display(message) if message else "网易云风控拦截"
+                logger.warning(
+                    f"[NCM] 扫码登录被风控: code={code} message={safe_log(message)}"
+                )
+                yield (
+                    f"网易云拒绝了扫码登录（code={code}）：{reason}\n"
+                    "> 请更换网络后重试，或改用手机号 / 邮箱登录。"
+                )
+                return
+
+            unknown += 1
+            logger.warning(
+                f"[NCM] 扫码返回未知状态: code={code} message={safe_log(message)}"
+            )
+            if unknown < 3:
+                continue
+            reason = safe_display(message) if message else "无返回消息"
+            yield (
+                f"网易云扫码返回未知状态（code={code}）：{reason}\n"
+                "> 已停止轮询，请重新执行登录命令。"
+            )
+            return
 
         yield "二维码登录超时，请重新执行登录命令"
 

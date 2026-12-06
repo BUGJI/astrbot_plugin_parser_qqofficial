@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from http import cookiejar
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -373,6 +374,24 @@ class CookieJar:
 
     # ---------------- update from response ----------------
 
+    @staticmethod
+    def _parse_cookie_expires(value: str) -> int:
+        """解析 Set-Cookie 的 Expires，兼容 RFC 1123 与旧格式。"""
+        if not value:
+            return 0
+        try:
+            expires_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if expires_at is None:
+            return 0
+        try:
+            timestamp = int(expires_at.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return 0
+        # 0 表示会话 Cookie；1970-01-01 这类过去时间用于删除 Cookie。
+        return timestamp if timestamp > 0 else -1
+
     def update_from_response(self, set_cookie_headers: list[str]) -> None:
         if not set_cookie_headers:
             return
@@ -402,21 +421,9 @@ class CookieJar:
                 domain = morsel["domain"] or f".{self.domain}"
                 secure = bool(morsel["secure"])
 
-                expires = 0
-                if morsel["expires"]:
-                    try:
-                        expires = int(
-                            time.mktime(
-                                time.strptime(
-                                    morsel["expires"], "%a, %d-%b-%Y %H:%M:%S %Z"
-                                )
-                            )
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            f"解析 expires 失败: {morsel['expires']}，错误: {e}"
-                        )
-                        expires = 0
+                expires = self._parse_cookie_expires(morsel["expires"])
+                if morsel["expires"] and not expires:
+                    logger.debug(f"解析 expires 失败: {morsel['expires']}")
 
                 existing = next(
                     (
