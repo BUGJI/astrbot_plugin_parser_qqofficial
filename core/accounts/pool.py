@@ -4,11 +4,13 @@ import asyncio
 import random
 import time
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from astrbot.api import logger
 
 from ..cookie import CookieJar
+from ..text import safe_inline
 from .errors import AccountConflict, NoAvailableAccount
 from .models import (
     ACTIVE,
@@ -26,6 +28,35 @@ if TYPE_CHECKING:
 
 _LEASE_WAIT_SECONDS = 3.0
 _PLATFORM_NAMES = {"bilibili": "B站", "ncm": "网易云"}
+
+
+@dataclass(slots=True)
+class PoolSnapshot:
+    """一个平台账号池的只读快照，展示层按需渲染。"""
+
+    platform: str
+    display: str
+    enabled: bool
+    accounts: list[AccountRecord]
+    filtered: bool = False
+
+
+@dataclass(slots=True)
+class CheckOutcome:
+    """单个账号的检测结果。"""
+
+    account: AccountRecord
+    state: str
+    reason: str = ""
+
+    @property
+    def label(self) -> str:
+        return {
+            "active": "可用",
+            "invalid": "失效",
+            "disabled": "禁用",
+            "unknown": "未知",
+        }.get(self.state, self.state)
 
 
 def _has_cookie(secret: dict[str, str], name: str) -> bool:
@@ -511,9 +542,14 @@ class AccountPoolManager:
                 if not self.enabled(platform):
                     continue
                 try:
-                    lines = await self.check_platform(platform)
-                    if lines:
-                        logger.info("[号池] 健康检查: " + " | ".join(lines))
+                    outcomes = await self.check_platform(platform)
+                    summary = " | ".join(
+                        f"{item.account.display_name}={item.label}"
+                        for item in outcomes
+                        if item.state != "disabled"
+                    )
+                    if summary:
+                        logger.info(f"[号池] 健康检查: {summary}")
                 except Exception as exc:
                     logger.warning(f"[号池] 健康检查失败 ({platform}): {exc!r}")
                 await asyncio.sleep(2)
@@ -619,7 +655,7 @@ class AccountPoolManager:
         if not is_admin and account.owner_id != (owner_id or ""):
             return False, "只能管理自己绑定的账号"
         pool.remove(account)
-        return True, f"已删除账号 {account.display_name}"
+        return True, f"已删除账号 {safe_inline(account.display_name)}"
 
     def set_disabled(
         self,
@@ -637,18 +673,35 @@ class AccountPoolManager:
         if not is_admin and account.owner_id != (owner_id or ""):
             return False, "只能管理自己绑定的账号"
         pool.set_disabled(account, disabled)
-        return True, f"{'已禁用' if disabled else '已启用'}账号 {account.display_name}"
+        return True, (
+            f"{'已禁用' if disabled else '已启用'}账号 "
+            f"{safe_inline(account.display_name)}"
+        )
 
-    async def check_platform(self, platform: str) -> list[str]:
+    async def check_platform(self, platform: str) -> list[CheckOutcome]:
         pool = self.get_pool(platform)
-        if not pool.accounts:
+        accounts = pool.list_accounts()
+        if not accounts:
             return []
         from .probes import probe_account
 
-        lines: list[str] = []
-        for account in pool.list_accounts():
-            result = await probe_account(self.cfg, platform, account.secret)
-            if result is not None:
+        outcomes: list[CheckOutcome] = []
+        for index, account in enumerate(accounts):
+            if account.status == DISABLED:
+                outcomes.append(CheckOutcome(account, "disabled", "已禁用"))
+                continue
+
+            try:
+                result = await probe_account(self.cfg, platform, account.secret)
+            except Exception as exc:
+                logger.debug(
+                    f"[号池] 检测异常 ({platform}/{account.display_name}): {exc!r}"
+                )
+                result = None
+
+            if result is None:
+                outcomes.append(CheckOutcome(account, "unknown", "检测失败"))
+            else:
                 if result.secret:
                     account.secret = result.secret
                 if result.uid:
@@ -665,59 +718,53 @@ class AccountPoolManager:
                     account.fail_count = 0
                     account.cooldown_until = 0.0
                     account.last_error = ""
+                    outcomes.append(CheckOutcome(account, "active"))
                 elif result.valid is False:
                     account.status = INVALID
                     account.last_error = result.reason
+                    outcomes.append(CheckOutcome(account, "invalid", result.reason))
+                else:
+                    outcomes.append(
+                        CheckOutcome(account, "unknown", result.reason or "无法判断")
+                    )
                 pool.save(account)
-                state = (
-                    "可用"
-                    if result.valid is True
-                    else "失效"
-                    if result.valid is False
-                    else "未知"
-                )
-                lines.append(f"{account.display_name}={state}")
-            await asyncio.sleep(1)
-        return lines
 
-    def status_lines(
+            if index < len(accounts) - 1:
+                await asyncio.sleep(1)
+        return outcomes
+
+    def snapshot(
         self,
         platform: str,
         *,
         owner_id: str | None = None,
         is_admin: bool = False,
-    ) -> list[str]:
+    ) -> PoolSnapshot:
         display = _PLATFORM_NAMES.get(platform, platform)
         if not self.enabled(platform):
-            return [f"{display}：号池未启用"]
-        pool = self.get_pool(platform)
-        accounts = pool.list_accounts(None if is_admin else owner_id)
-        if not accounts:
-            return [f"{display}：暂无账号"]
-        now = time.time()
-        lines = [f"{display}：{len(accounts)} 个账号"]
-        for index, account in enumerate(accounts, start=1):
-            status = self._status_text(account, now)
-            lines.append(
-                f"  {index}. {account.display_name}（{account.uid or account.id}）"
-                f" {status} 成功 {account.success_count} / 失败 {account.fail_count}"
-            )
-        return lines
+            return PoolSnapshot(platform, display, False, [])
+        accounts = self.get_pool(platform).list_accounts(
+            None if is_admin else (owner_id or "")
+        )
+        return PoolSnapshot(
+            platform,
+            display,
+            True,
+            accounts,
+            filtered=not is_admin,
+        )
 
-    @staticmethod
-    def _status_text(account: AccountRecord, now: float) -> str:
-        if account.status == INVALID:
-            return "失效"
-        if account.status == DISABLED:
-            return "已禁用"
-        if account.cooldown_until > now:
-            remaining = int(account.cooldown_until - now)
-            return f"冷却 {remaining}s"
-        return "可用"
-
-    def summary(self) -> list[str]:
-        lines: list[str] = []
+    def snapshots(
+        self,
+        *,
+        owner_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[PoolSnapshot]:
+        result: list[PoolSnapshot] = []
         for platform in getattr(self.config, "platforms", None) or []:
-            if self.enabled(platform):
-                lines.extend(self.status_lines(platform, is_admin=True))
-        return lines or ["号池未启用"]
+            if not self.enabled(platform):
+                continue
+            result.append(
+                self.snapshot(platform, owner_id=owner_id, is_admin=is_admin)
+            )
+        return result

@@ -14,6 +14,8 @@ from ..parsers.ncm_login import (
     QR_STATUS_SCANNED,
     QR_STATUS_SUCCESS,
 )
+from ..text import safe_inline
+from . import presenter
 from .base import LoginMessage, LoginProvider, LoginQRCode, LoginStatus
 
 if TYPE_CHECKING:
@@ -188,13 +190,13 @@ class NeteaseLoginProvider(LoginProvider):
                     yield item
             elif act in {"手机", "phone"}:
                 if len(args) < 2:
-                    yield "用法：/解析登录 网易云 手机 <手机号> <密码>"
+                    yield "用法：/解析登录 网易云 手机 【手机号】 【密码】"
                 else:
                     ok, info, _ = await login.login_cellphone(args[0], password=args[1])
                     yield await self._login_result(login, ok, info, owner_id)
             elif act in {"短信", "sms"}:
                 if len(args) < 1:
-                    yield "用法：/解析登录 网易云 短信 <手机号> [验证码]"
+                    yield "用法：/解析登录 网易云 短信 【手机号】 [验证码]"
                 elif len(args) == 1:
                     if self._pool_enabled():
                         login = self._make_login(
@@ -218,7 +220,7 @@ class NeteaseLoginProvider(LoginProvider):
                     yield result
             elif act in {"邮箱", "email"}:
                 if len(args) < 2:
-                    yield "用法：/解析登录 网易云 邮箱 <邮箱> <密码>"
+                    yield "用法：/解析登录 网易云 邮箱 【邮箱】 【密码】"
                 else:
                     ok, info, _ = await login.login_email(args[0], args[1])
                     yield await self._login_result(login, ok, info, owner_id)
@@ -226,15 +228,16 @@ class NeteaseLoginProvider(LoginProvider):
                 yield (await self._status_from(login)).render()
             elif act in {"刷新", "refresh"}:
                 if self.pool is not None and self.pool.enabled(self.key):
-                    lines = await self.pool.check_platform(self.key)
-                    yield "\n".join(lines) if lines else "网易云：号池暂无账号"
+                    snapshot = self.pool.snapshot(self.key, is_admin=True)
+                    outcomes = await self.pool.check_platform(self.key)
+                    yield presenter.format_check(snapshot, outcomes)
                 else:
                     ok, info = await login.refresh(force=True)
                     if ok:
                         self._reload_parser()
                     yield info
             else:
-                yield self.help_text()
+                yield f"{self.help_text()}\n\n> 发送 /解析登录 查看完整帮助"
         finally:
             await login.close()
 
@@ -320,21 +323,17 @@ class NeteaseLoginProvider(LoginProvider):
             logger.warning(f"[NCM] 写入号池失败: {exc!r}")
             return f"登录成功，但写入号池失败：{exc}"
         action = "已加入号池" if created else "已更新号池账号"
-        return f"{action}：{saved.display_name}"
+        return f"{action}：{safe_inline(saved.display_name)}"
 
     def help_text(self) -> str:
         return (
-            "网易云登录\n"
-            "用法：\n"
-            "  /解析登录 网易云                   查看默认登录状态\n"
-            "  /解析登录 网易云 添加              扫码登录并加入号池\n"
-            "  /解析登录 网易云 扫码              扫码登录\n"
-            "  /解析登录 网易云 手机 <手机号> <密码>\n"
-            "  /解析登录 网易云 短信 <手机号>     发送短信验证码\n"
-            "  /解析登录 网易云 短信 <手机号> <验证码>\n"
-            "  /解析登录 网易云 邮箱 <邮箱> <密码>\n"
-            "  /解析登录 网易云 账号              查看号池账号\n"
-            "  /解析登录 网易云 刷新              刷新默认登录 Cookie\n"
+            "**网易云**\n\n"
+            "- /解析登录 网易云 扫码  扫码登录\n"
+            "- /解析登录 网易云 手机 【手机号】 【密码】\n"
+            "- /解析登录 网易云 短信 【手机号】 [验证码]\n"
+            "- /解析登录 网易云 邮箱 【邮箱】 【密码】\n"
+            "- /解析登录 网易云 刷新  刷新默认登录 Cookie\n"
+            "\n"
             "提示：扫码 Cookie 无法通过刷新接口保活，"
             "长期会话请使用手机/邮箱登录。"
         )

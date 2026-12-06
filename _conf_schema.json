@@ -214,7 +214,7 @@
             },
             "qq_markdown": {
                 "description": "Markdown 发送模式",
-                "hint": "auto：有标题或链接时用 Markdown（可点击链接）；off：始终纯文本",
+                "hint": "auto：解析结果有标题/链接时用 Markdown，命令输出也优先使用 Markdown；off：始终纯文本",
                 "type": "string",
                 "options": [
                     "auto",

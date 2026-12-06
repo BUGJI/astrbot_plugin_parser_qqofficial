@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from astrbot.api import logger
 
 from ..parsers.bilibili.login import BilibiliLogin
+from ..text import safe_inline
 from .base import LoginMessage, LoginProvider, LoginQRCode, LoginStatus
 
 if TYPE_CHECKING:
@@ -93,7 +94,7 @@ class BilibiliLoginProvider(LoginProvider):
         elif act in {"状态", "status"}:
             yield (await self.status()).render()
         else:
-            yield self.help_text()
+            yield f"{self.help_text()}\n\n> 发送 /解析登录 查看完整帮助"
 
     def _binding_login(self) -> BilibiliLogin:
         if self.pool is not None and self.pool.enabled(self.key):
@@ -159,15 +160,7 @@ class BilibiliLoginProvider(LoginProvider):
             logger.warning(f"[B站] 写入号池失败: {exc!r}")
             return f"登录成功，但写入号池失败：{exc}"
         action = "加入号池" if created else "已更新号池账号"
-        return f"{action}：{account.display_name}"
+        return f"{action}：{safe_inline(account.display_name)}"
 
     def help_text(self) -> str:
-        return (
-            "B站登录\n"
-            "用法：\n"
-            "  /解析登录 B站          查看默认登录状态\n"
-            "  /解析登录 B站 添加     扫码登录并加入号池\n"
-            "  /解析登录 B站 扫码     扫码登录\n"
-            "  /解析登录 B站 账号     查看号池账号\n"
-            "  /解析登录 B站 状态     查看默认登录状态"
-        )
+        return "**B站**\n\n- /解析登录 B站 扫码  扫码登录（同 添加）"
