@@ -4,4 +4,4 @@ desc: 适配 QQ 官方机器人 API 的链接解析器。支持视频、图集�
 help: 略
 version: v1.6.2-qqofficial.1
 author: Zhalslar (上游) / BUGJI (QQ官方适配)
-repo: https://github.com/BUGJI/astrbot_plugin_parser_qqoffical
+repo: https://github.com/BUGJI/astrbot_plugin_parser_qqofficial
