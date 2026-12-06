@@ -1,7 +1,7 @@
 import asyncio
 import io
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 
 import qrcode
 from bilibili_api import Credential
@@ -68,6 +68,49 @@ class BilibiliLogin:
         self._credential: Credential | None = None
         self._qr_key: str | None = None
 
+    @staticmethod
+    def _canonical_cookies(cookies: Mapping[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for key, value in cookies.items():
+            if not value:
+                continue
+            normalized[str(key)] = str(value)
+        for canonical in ("SESSDATA", "bili_jct", "DedeUserID", "ac_time_value"):
+            lowered = canonical.casefold()
+            for key, value in cookies.items():
+                if str(key).casefold() == lowered and value:
+                    normalized[canonical] = str(value)
+                    break
+        return normalized
+
+    def credential_from_secret(self, secret: Mapping[str, str]) -> Credential | None:
+        """从号池保存的 Cookie 字典构造 Credential，不发网络请求。"""
+        cookies = self._canonical_cookies(secret)
+        if not cookies.get("SESSDATA"):
+            return None
+        try:
+            credential = Credential.from_cookies(cookies)
+        except Exception as exc:
+            logger.debug(f"[B站] 构造凭证失败: {exc!r}")
+            return None
+        return credential if credential.has_sessdata() else None
+
+    async def fetch_self_info(self, credential: Credential) -> dict:
+        """获取当前账号信息，失败返回空字典。"""
+        try:
+            from bilibili_api import user
+        except Exception:
+            return {}
+        getter = getattr(user, "get_self_info", None)
+        if getter is None:
+            return {}
+        try:
+            info = await getter(credential)
+        except Exception as exc:
+            logger.debug(f"[B站] 获取账号信息失败: {exc!r}")
+            return {}
+        return info if isinstance(info, dict) else {}
+
     def _save_credential(self):
         """存储哔哩哔哩登录凭证"""
         if self._credential is None:
@@ -123,7 +166,9 @@ class BilibiliLogin:
         qr.make_image(fill_color="black", back_color="white").save(buffer, format="PNG")
         return buffer.getvalue()
 
-    async def check_qr_state(self) -> AsyncGenerator[str, None]:
+    async def check_qr_state(
+        self, *, persist: bool = True
+    ) -> AsyncGenerator[str, None]:
         """检查二维码登录状态"""
         if not self._qr_key:
             yield "未找到二维码, 请重新生成"
@@ -158,7 +203,8 @@ class BilibiliLogin:
                         dedeuserid=cookies.get("DedeUserID", ""),
                         ac_time_value=payload.get("refresh_token") or "",
                     )
-                    await asyncio.to_thread(self._save_credential)
+                    if persist:
+                        await asyncio.to_thread(self._save_credential)
                     yield "登录成功"
                     return
 

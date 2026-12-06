@@ -143,6 +143,7 @@ class BaseParser:
         self.cfg = config
         self.data_dir = self.cfg.data_dir
         self.downloader = downloader
+        self.account_pool = None
         self._session: ClientSession | None = None
 
     def configure_cookies(
@@ -205,6 +206,10 @@ class BaseParser:
     @classmethod
     def allowed_quality_values(cls, kind: str) -> tuple[str, ...] | None:
         """该平台支持的档位（保持展示顺序）；None 表示不区分档位。"""
+        return None
+
+    def required_capabilities(self) -> dict[str, Any] | None:
+        """当前请求希望账号具备的能力（由号池做优先匹配，不匹配时静默回退）。"""
         return None
 
     @property

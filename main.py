@@ -11,6 +11,7 @@ from astrbot.core.message.components import At, Image, Json, Plain, Reply
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.message_type import MessageType
 
+from .core.accounts import AccountPoolManager, account_context, is_auth_error
 from .core.clean import CacheCleaner
 from .core.config import PluginConfig
 from .core.data import AudioContent, VideoContent
@@ -55,13 +56,35 @@ from .core.utils import (
 
 LOGIN_COMMAND = "解析登录"
 LOGIN_HELP_ALIASES = {"帮助", "help", "用法", "-h", "--help"}
-LOGIN_STATUS_ALIASES = {"状态", "status"}
+LOGIN_STATUS_ALIASES = {"状态", "status", "号池", "账号池"}
+LOGIN_BIND_ACTIONS = {
+    "扫码",
+    "qr",
+    "qrcode",
+    "登录",
+    "login",
+    "添加",
+    "add",
+    "手机",
+    "phone",
+    "短信",
+    "sms",
+    "邮箱",
+    "email",
+}
+LOGIN_LIST_ACTIONS = {"账号", "账号列表", "列表", "我的账号", "accounts", "list"}
+LOGIN_DELETE_ACTIONS = {"删除", "移除", "delete", "remove"}
+LOGIN_CHECK_ACTIONS = {"检测", "检查", "check"}
+LOGIN_DISABLE_ACTIONS = {"禁用", "disable"}
+LOGIN_ENABLE_ACTIONS = {"启用", "enable"}
 
 
 class ParserPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.cfg = PluginConfig(config, context=context)
+        # 账号池
+        self.account_pool = AccountPoolManager(self.cfg)
         # 渲染器
         self.renderer = Renderer(self.cfg)
         # 下载器
@@ -99,9 +122,13 @@ class ParserPlugin(Star):
         await asyncio.to_thread(Renderer.load_resources)
         # 注册解析器
         self._register_parser()
+        # 启动号池健康检查
+        await self.account_pool.start()
 
     async def terminate(self):
         """插件卸载时触发"""
+        # 停止号池健康检查
+        await self.account_pool.stop()
         # 关下载器里的会话
         await self.downloader.close()
         # 关所有解析器里的会话 (去重后的实例)
@@ -146,6 +173,7 @@ class ParserPlugin(Star):
 
             # 一个平台一个 parser 实例
             parser = cls(self.cfg, self.downloader)
+            parser.account_pool = self.account_pool
             self.parsers[platform_name] = parser
 
             # 关键词 → parser（同关键词后注册者覆盖，需显式告警）
@@ -479,9 +507,19 @@ class ParserPlugin(Star):
             pass
 
         try:
-            result = await parser.parse_with_quality(
-                url, quality or None, kind=kind, strict=True
-            )
+            capability = None
+            if quality:
+                with quality_context(
+                    {kind: QualityRequest(quality, kind, strict=True)}
+                ):
+                    capability = parser.required_capabilities()
+
+            async def factory():
+                return await parser.parse_with_quality(
+                    url, quality or None, kind=kind, strict=True
+                )
+
+            result = await self._parse_with_account(parser, factory, capability)
         except Exception as e:
             self.menu_registry.release_action(key)
             logger.warning(f"[画质菜单] 重新解析失败: {url}, quality={quality}, {e!r}")
@@ -758,6 +796,50 @@ class ParserPlugin(Star):
             self.preferences.get("*", user_id, "image"), IMAGE_VALUES
         )
 
+    async def _parse_with_account(self, parser: BaseParser, factory, capability=None):
+        """在号池租约上下文中执行解析，账号失效时自动换号重试。"""
+        platform = parser.platform.name
+        if not self.account_pool.enabled(platform):
+            with account_context(None):
+                return await factory()
+
+        retries = 0
+        try:
+            retries = max(
+                0, int(getattr(self.cfg.account_pool, "max_retry_accounts", 2) or 0)
+            )
+        except (TypeError, ValueError):
+            retries = 2
+
+        last_error: Exception | None = None
+        for attempt in range(retries + 1):
+            lease = None
+            try:
+                async with self.account_pool.lease(platform, capability) as lease:
+                    with account_context(lease):
+                        try:
+                            result = await factory()
+                        except Exception as exc:
+                            if lease is not None:
+                                lease.report_failure(
+                                    auth=is_auth_error(exc), reason=str(exc)
+                                )
+                            raise
+                    if lease is not None:
+                        lease.report_success()
+                    return result
+            except Exception as exc:
+                last_error = exc
+                if lease is None or not is_auth_error(exc) or attempt >= retries:
+                    raise
+                logger.warning(
+                    f"[号池][{platform}] 账号失效，换号重试 "
+                    f"({attempt + 1}/{retries}): {exc!r}"
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("解析失败")
+
     async def _parse_with_preferences(
         self,
         parser: BaseParser,
@@ -767,10 +849,14 @@ class ParserPlugin(Star):
     ):
         requests = self._quality_requests(parser.platform.name, user_id)
         image = self._image_preference(user_id)
-        if not requests and image is None:
-            return await parser.parse(keyword, searched)
         with quality_context(requests, image=image):
-            return await parser.parse(keyword, searched)
+            capability = parser.required_capabilities()
+
+        async def factory():
+            with quality_context(requests, image=image):
+                return await parser.parse(keyword, searched)
+
+        return await self._parse_with_account(parser, factory, capability)
 
     @staticmethod
     def _global_quality(parser: BaseParser, kind: str) -> str | None:
@@ -909,11 +995,13 @@ class ParserPlugin(Star):
                     self.cfg,
                     enabled=bilibili is not None,
                     login=getattr(bilibili, "login", None),
+                    pool=self.account_pool,
                 ),
                 NeteaseLoginProvider(
                     self.cfg,
                     enabled=ncm is not None,
                     parser=ncm if isinstance(ncm, NCMParser) else None,
+                    pool=self.account_pool,
                 ),
             ]
         )
@@ -928,12 +1016,61 @@ class ParserPlugin(Star):
             tokens = tokens[1:]
         return tokens
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    def _login_owner(self, event: AstrMessageEvent) -> str:
+        try:
+            sender = str(event.get_sender_id() or "")
+        except Exception:
+            sender = ""
+        return sender or str(event.unified_msg_origin)
+
+    def _can_bind(self, event: AstrMessageEvent) -> bool:
+        if self._is_admin(event):
+            return True
+        permission = str(
+            getattr(self.cfg.account_pool, "bind_permission", "admin") or "admin"
+        ).casefold()
+        if permission == "everyone":
+            return True
+        if permission == "whitelist":
+            whitelist = {
+                str(item)
+                for item in (
+                    getattr(self.cfg.account_pool, "bind_whitelist", None) or []
+                )
+            }
+            return (
+                self._login_owner(event) in whitelist
+                or str(event.unified_msg_origin) in whitelist
+            )
+        return False
+
+    def _bind_private_allowed(self, event: AstrMessageEvent) -> bool:
+        if self._is_admin(event):
+            return True
+        private_only = getattr(self.cfg.account_pool, "bind_private_only", None)
+        if private_only is not None and not bool(private_only):
+            return True
+        try:
+            return bool(event.is_private_chat())
+        except Exception:
+            return False
+
+    def _pool_lines(self, provider, event: AstrMessageEvent) -> list[str]:
+        if not self.account_pool.enabled(provider.key):
+            return [f"{provider.display_name}：号池未启用"]
+        return self.account_pool.status_lines(
+            provider.key,
+            owner_id=self._login_owner(event),
+            is_admin=self._is_admin(event),
+        )
+
     @filter.command(LOGIN_COMMAND)
     async def parser_login(self, event: AstrMessageEvent):
-        """统一的解析登录入口：B站 / 网易云（仅管理员）"""
+        """统一的解析登录入口：B站 / 网易云（按配置决定谁可以绑定）"""
         args = self._login_args(event)
         registry = self._login_registry()
+        is_admin = self._is_admin(event)
+        owner_id = "admin" if is_admin else self._login_owner(event)
 
         if not args or args[0].casefold() in LOGIN_HELP_ALIASES:
             yield event.plain_result(registry.help_text())
@@ -941,8 +1078,19 @@ class ParserPlugin(Star):
 
         token = args[0]
         if token.casefold() in LOGIN_STATUS_ALIASES:
-            lines = await registry.status_all()
-            yield event.plain_result("\n".join(lines))
+            if is_admin:
+                lines = await registry.status_all()
+                if any(
+                    self.account_pool.enabled(provider.key)
+                    for provider in registry.available_providers
+                ):
+                    lines.extend(self.account_pool.summary())
+            else:
+                lines = []
+                for provider in registry.available_providers:
+                    if self.account_pool.enabled(provider.key):
+                        lines.extend(self._pool_lines(provider, event))
+            yield event.plain_result("\n".join(lines or ["号池未启用"]))
             return
 
         provider = registry.resolve(token)
@@ -956,12 +1104,89 @@ class ParserPlugin(Star):
             return
 
         action = args[1] if len(args) > 1 else provider.default_action
-        if action.casefold() in LOGIN_HELP_ALIASES:
+        act = action.strip().casefold()
+        if act in LOGIN_HELP_ALIASES:
             yield event.plain_result(provider.help_text())
             return
 
+        if act in LOGIN_LIST_ACTIONS:
+            if not self.account_pool.enabled(provider.key):
+                yield event.plain_result(f"{provider.display_name}：号池未启用")
+                return
+            yield event.plain_result("\n".join(self._pool_lines(provider, event)))
+            return
+
+        if act in LOGIN_DELETE_ACTIONS:
+            if len(args) < 3:
+                yield event.plain_result(
+                    f"用法：/解析登录 {provider.display_name} 删除 <序号|uid>"
+                )
+                return
+            if not self.account_pool.enabled(provider.key):
+                yield event.plain_result(f"{provider.display_name}：号池未启用")
+                return
+            ok, message = self.account_pool.remove_account(
+                provider.key, args[2], owner_id=owner_id, is_admin=is_admin
+            )
+            yield event.plain_result(message)
+            return
+
+        if act in LOGIN_CHECK_ACTIONS:
+            if not is_admin:
+                yield event.plain_result("仅管理员可以触发账号检测")
+                return
+            if not self.account_pool.enabled(provider.key):
+                yield event.plain_result(f"{provider.display_name}：号池未启用")
+                return
+            try:
+                lines = await self.account_pool.check_platform(provider.key)
+            except Exception as exc:
+                logger.warning(f"[号池] 检测失败 ({provider.key}): {exc!r}")
+                yield event.plain_result(f"检测失败：{exc}")
+                return
+            yield event.plain_result(
+                "\n".join(lines) if lines else f"{provider.display_name}：暂无账号"
+            )
+            return
+
+        if act in LOGIN_DISABLE_ACTIONS or act in LOGIN_ENABLE_ACTIONS:
+            if len(args) < 3:
+                yield event.plain_result(
+                    f"用法：/解析登录 {provider.display_name} "
+                    f"{'禁用' if act in LOGIN_DISABLE_ACTIONS else '启用'} <序号|uid>"
+                )
+                return
+            if not self.account_pool.enabled(provider.key):
+                yield event.plain_result(f"{provider.display_name}：号池未启用")
+                return
+            ok, message = self.account_pool.set_disabled(
+                provider.key,
+                args[2],
+                act in LOGIN_DISABLE_ACTIONS,
+                owner_id=owner_id,
+                is_admin=is_admin,
+            )
+            yield event.plain_result(message)
+            return
+
+        if act in LOGIN_BIND_ACTIONS:
+            if not self._can_bind(event):
+                yield event.plain_result(
+                    "当前配置不允许你绑定账号，请联系管理员或检查 account_pool.bind_permission"
+                )
+                return
+            if not is_admin and not self.account_pool.enabled(provider.key):
+                yield event.plain_result("号池未启用，仅管理员可修改默认登录凭证")
+                return
+            if not self._bind_private_allowed(event):
+                yield event.plain_result("请私聊机器人绑定账号")
+                return
+        elif not is_admin:
+            yield event.plain_result("无权限执行该操作")
+            return
+
         try:
-            async for item in provider.run(action, args[2:]):
+            async for item in provider.run(action, args[2:], owner_id=owner_id):
                 if isinstance(item, LoginQRCode):
                     yield event.chain_result([Image.fromBytes(item.data)])
                 else:
@@ -980,7 +1205,13 @@ class ParserPlugin(Star):
                 parser = self.parser_map[kw]
                 if user_id:
                     return await self._parse_with_preferences(parser, kw, m, user_id)
-                return await parser.parse(kw, m)
+
+                async def factory():
+                    return await parser.parse(kw, m)
+
+                return await self._parse_with_account(
+                    parser, factory, parser.required_capabilities()
+                )
         raise ValueError(f"未匹配到支持的解析器: {url}")
 
     async def parse_and_send(self, event: AstrMessageEvent, url: str) -> bool:

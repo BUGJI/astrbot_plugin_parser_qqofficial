@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 from http import cookiejar
 from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import urlparse
 
 from astrbot.api import logger
@@ -70,7 +71,9 @@ class CookieJar:
     ) -> None:
         self.domain = domain.lower()
 
-        self.cookie_file = config.cookie_dir / f"{parser_cfg.name}_cookies.txt"
+        self.cookie_file: Path | None = (
+            config.cookie_dir / f"{parser_cfg.name}_cookies.txt"
+        )
         self.cookies: list[Cookie] = []
 
         self.raw_cookies = parser_cfg.cookies
@@ -82,8 +85,27 @@ class CookieJar:
             if write_raw:
                 self.save_to_file()
 
-        if self.cookie_file.exists():
+        if self.cookie_file is not None and self.cookie_file.exists():
             self.load_from_file()
+
+    @classmethod
+    def from_cookie_string(cls, domain: str, cookies_str: str) -> "CookieJar":
+        """用内存中的 Cookie 字符串创建 Jar，不读写任何文件。"""
+        jar = cls.__new__(cls)
+        jar.domain = domain.lower()
+        jar.cookie_file = None
+        jar.cookies = []
+        jar.raw_cookies = cookies_str
+        jar.cookies_str = ""
+        if cookies_str:
+            jar.cookies_str = jar.clean_cookies_str(cookies_str)
+            jar._load_from_cookies_str(jar.cookies_str)
+        return jar
+
+    @classmethod
+    def empty(cls, domain: str) -> "CookieJar":
+        """创建一个空的、不落盘的内存 Jar。"""
+        return cls.from_cookie_string(domain, "")
 
     def replace_from_cookie_string(self, cookies_str: str) -> None:
         """用一整串 Cookie 覆盖当前 Cookie 并落盘"""
@@ -99,7 +121,7 @@ class CookieJar:
     # ---------------- public ----------------
 
     def file_exists(self) -> bool:
-        return self.cookie_file.exists()
+        return self.cookie_file is not None and self.cookie_file.exists()
 
     def get(
         self, path: str = "/", secure: bool = True, domain: str | None = None
@@ -132,7 +154,7 @@ class CookieJar:
     def purge_expired(self) -> None:
         self.cookies = [c for c in self.cookies if not c.is_expired()]
         self._sync_cookies_str()
-        if self.cookie_file.exists() or self.cookies:
+        if self.cookie_file is not None and (self.cookie_file.exists() or self.cookies):
             self.save_to_file()
 
     def _matching_cookies(
@@ -293,6 +315,8 @@ class CookieJar:
         self._sync_cookies_str()
 
     def save_to_file(self) -> None:
+        if self.cookie_file is None:
+            return
         cj = cookiejar.MozillaCookieJar(self.cookie_file)
 
         for c in self.cookies:
@@ -322,6 +346,8 @@ class CookieJar:
         logger.debug(f"已保存 {len(cj)} 个 Cookie 到 {self.cookie_file}")
 
     def load_from_file(self) -> None:
+        if self.cookie_file is None:
+            return
         cj = cookiejar.MozillaCookieJar(self.cookie_file)
         try:
             cj.load(ignore_discard=True, ignore_expires=True)
@@ -361,7 +387,7 @@ class CookieJar:
         ignored_items = []
 
         for header in set_cookie_headers:
-            logger.debug(f"解析 Set-Cookie: {header}")
+            logger.debug("解析 Set-Cookie 头")
 
             sc = SimpleCookie()
             sc.load(header)
@@ -414,17 +440,14 @@ class CookieJar:
                         )
                         continue
 
-                    old_value = existing.value
                     existing.value = value
                     existing.secure = secure
                     existing.expires = expires
 
-                    updated_items.append(
-                        (name, domain, path, old_value, value, secure, expires)
-                    )
+                    updated_items.append((name, domain, path, secure, expires))
                     logger.debug(
                         f"Cookie 更新: {name} (domain={domain}, path={path}) "
-                        f"old_value={old_value} new_value={value} secure={secure} expires={expires}"
+                        f"secure={secure} expires={expires}"
                     )
                 else:
                     self.cookies.append(
@@ -437,10 +460,10 @@ class CookieJar:
                             expires=expires,
                         )
                     )
-                    added_items.append((name, domain, path, value, secure, expires))
+                    added_items.append((name, domain, path, secure, expires))
                     logger.debug(
                         f"Cookie 新增: {name} (domain={domain}, path={path}) "
-                        f"value={value} secure={secure} expires={expires}"
+                        f"secure={secure} expires={expires}"
                     )
 
                 updated = True
@@ -453,4 +476,3 @@ class CookieJar:
                 f"(新增 {len(added_items)}，更新 {len(updated_items)}，忽略 {len(ignored_items)})"
             )
             logger.debug(f"当前 Cookie 总数: {len(self.cookies)}")
-            logger.debug(f"当前 cookies_str: {self.cookies_str}")

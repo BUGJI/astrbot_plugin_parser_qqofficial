@@ -28,8 +28,9 @@ class BilibiliLoginProvider(LoginProvider):
         *,
         enabled: bool,
         login: BilibiliLogin | None = None,
+        pool=None,
     ):
-        super().__init__(config)
+        super().__init__(config, pool=pool)
         self._enabled = enabled
         self._login = login
 
@@ -70,52 +71,103 @@ class BilibiliLoginProvider(LoginProvider):
             account=nickname or uid,
         )
 
-    async def _fetch_nickname(self, credential: Credential) -> str:
+    async def _fetch_info(self, credential: Credential) -> dict:
         try:
-            from bilibili_api import user
-        except Exception:
-            return ""
-
-        getter = getattr(user, "get_self_info", None)
-        if getter is None:
-            return ""
-        try:
-            info = await getter(credential)
+            info = await self.login.fetch_self_info(credential)
         except Exception as e:
             logger.debug(f"[B站] 获取账号信息失败: {e!r}")
-            return ""
-        if not isinstance(info, dict):
-            return ""
+            return {}
+        return info if isinstance(info, dict) else {}
+
+    async def _fetch_nickname(self, credential: Credential) -> str:
+        info = await self._fetch_info(credential)
         return str(info.get("name") or info.get("uname") or "")
 
     async def run(
-        self, action: str, args: list[str]
+        self, action: str, args: list[str], *, owner_id: str = ""
     ) -> AsyncGenerator[LoginMessage, None]:
         act = action.strip().casefold()
-        if act in {"扫码", "qr", "qrcode", "登录", "login"}:
-            async for item in self._run_qr():
+        if act in {"扫码", "qr", "qrcode", "登录", "login", "添加", "add"}:
+            async for item in self._run_qr(owner_id):
                 yield item
         elif act in {"状态", "status"}:
             yield (await self.status()).render()
         else:
             yield self.help_text()
 
-    async def _run_qr(self) -> AsyncGenerator[LoginMessage, None]:
+    def _binding_login(self) -> BilibiliLogin:
+        if self.pool is not None and self.pool.enabled(self.key):
+            # 号池模式下使用独立实例，避免和正在解析的共享 login 抢二维码状态
+            return BilibiliLogin(self.cfg)
+        return self.login
+
+    async def _run_qr(self, owner_id: str = "") -> AsyncGenerator[LoginMessage, None]:
+        login = self._binding_login()
         try:
-            png = await self.login.login_with_qrcode()
+            png = await login.login_with_qrcode()
         except Exception as e:
             yield f"获取B站二维码失败：{e}"
             return
 
         yield LoginQRCode(png)
-        async for message in self.login.check_qr_state():
+        success = False
+        persist = not (self.pool is not None and self.pool.enabled(self.key))
+        async for message in login.check_qr_state(persist=persist):
+            if isinstance(message, str) and "登录成功" in message:
+                success = True
             yield message
+
+        if success and login._credential is not None:
+            account_message = await self._save_account(login._credential, owner_id)
+            if account_message:
+                yield account_message
+
+    async def _save_account(self, credential: Credential, owner_id: str) -> str:
+        if self.pool is None or not self.pool.enabled(self.key):
+            return ""
+        info = await self._fetch_info(credential)
+        uid = str(
+            getattr(credential, "dedeuserid", "")
+            or info.get("mid")
+            or ""
+        )
+        nickname = str(info.get("name") or info.get("uname") or "")
+        vip_info = info.get("vip") if isinstance(info.get("vip"), dict) else {}
+        capabilities = {"logged_in": True}
+        if info:
+            capabilities["vip"] = bool(vip_info.get("status") or info.get("vipStatus"))
+        try:
+            cookies = {
+                name: value
+                for name, value in credential.get_cookies().items()
+                if value
+            }
+        except Exception as exc:
+            logger.warning(f"[B站] 读取登录凭证失败: {exc!r}")
+            return "登录成功，但读取凭证失败，未写入号池"
+
+        try:
+            account, created = await self.pool.upsert_account(
+                "bilibili",
+                secret=cookies,
+                uid=uid,
+                nickname=nickname,
+                owner_id=owner_id or "admin",
+                capabilities=capabilities,
+            )
+        except Exception as exc:
+            logger.warning(f"[B站] 写入号池失败: {exc!r}")
+            return f"登录成功，但写入号池失败：{exc}"
+        action = "加入号池" if created else "已更新号池账号"
+        return f"{action}：{account.display_name}"
 
     def help_text(self) -> str:
         return (
             "B站登录\n"
             "用法：\n"
-            "  /解析登录 B站          查看登录状态\n"
+            "  /解析登录 B站          查看默认登录状态\n"
+            "  /解析登录 B站 添加     扫码登录并加入号池\n"
             "  /解析登录 B站 扫码     扫码登录\n"
-            "  /解析登录 B站 状态     查看登录状态"
+            "  /解析登录 B站 账号     查看号池账号\n"
+            "  /解析登录 B站 状态     查看默认登录状态"
         )

@@ -45,14 +45,19 @@ class LoginRegistry:
         available = self.available_providers
         names = "、".join(provider.display_name for provider in available) or "无"
         lines = [
-            "解析登录（仅管理员）",
+            "解析登录",
             "用法：",
             "  /解析登录                 查看本帮助",
-            "  /解析登录 状态            查看各平台登录状态",
-            "  /解析登录 <平台>          查看该平台登录状态",
-            "  /解析登录 <平台> <动作>    执行指定登录/刷新动作",
+            "  /解析登录 状态            查看号池与登录状态（别名：号池）",
+            "  /解析登录 <平台>          查看该平台默认登录状态",
+            "  /解析登录 <平台> 添加     登录并加入号池（扫码/手机/邮箱等）",
+            "  /解析登录 <平台> 账号     查看号池账号",
+            "  /解析登录 <平台> 删除 <序号|uid>",
+            "  /解析登录 <平台> 检测     检查号池账号登录态（管理员）",
+            "  /解析登录 <平台> 启用/禁用 <序号|uid>",
             "",
             f"可用平台：{names}",
+            "提示：号池关闭时，登录仍会写入该平台原有的默认 Cookie。",
         ]
         for provider in available:
             lines.extend(["", provider.help_text()])

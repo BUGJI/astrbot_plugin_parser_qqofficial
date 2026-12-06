@@ -351,11 +351,29 @@ class NetworkConfig(ConfigNode):
     clean_cron: str
 
 
+class AccountPoolConfig(ConfigNode):
+    enabled: bool
+    platforms: list[str]
+    strategy: str
+    max_concurrent_per_account: int
+    max_retry_accounts: int
+    cooldown_seconds: int
+    max_failures: int
+    health_check_interval: int
+    fallback_to_default: bool
+    quality_guard: bool
+    bind_permission: str
+    bind_whitelist: list[str]
+    bind_max_per_user: int
+    bind_private_only: bool
+
+
 class PluginConfig(ConfigNode):
     basic: BasicConfig
     media: MediaConfig
     qq_send: QQSendConfig
     network: NetworkConfig
+    account_pool: AccountPoolConfig
     parsers_template: list[dict[str, Any]]
 
     _plugin_name = _PLUGIN_NAME

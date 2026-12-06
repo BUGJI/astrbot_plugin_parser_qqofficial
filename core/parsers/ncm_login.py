@@ -43,6 +43,11 @@ QR_STATUS_WAITING = 801
 QR_STATUS_SCANNED = 802
 QR_STATUS_SUCCESS = 803
 
+
+class NCMAuthError(Exception):
+    """网易云登录态失效。"""
+
+
 QUALITY_LABELS = {
     "standard": "标准 128K",
     "exhigh": "极高 320K",
@@ -90,6 +95,7 @@ class NCMLogin:
         jar: CookieJar | None = None,
         session: ClientSession | None = None,
         proxy: str | None = None,
+        persist_config: bool = True,
     ) -> None:
         self.cfg = config
         self.parser_cfg = config.parser.ncm
@@ -98,6 +104,7 @@ class NCMLogin:
         )
         self._session = session
         self._owned_session: ClientSession | None = None
+        self._persist_config = persist_config
         self._proxy = (
             proxy
             if proxy is not None
@@ -191,6 +198,10 @@ class NCMLogin:
             body_cookie = body.get("cookie")
             if isinstance(body_cookie, str) and body_cookie.strip():
                 self.jar.replace_from_cookie_string(body_cookie)
+
+            if body.get("code") == 301 and self.has_login():
+                message = str(body.get("message") or body.get("msg") or "")
+                raise NCMAuthError(f"网易云登录态失效: {message}".strip())
             return body
 
     def persist(self) -> str:
@@ -199,11 +210,12 @@ class NCMLogin:
         if not cookie:
             return ""
 
-        try:
-            self.parser_cfg.cookies = cookie
-            self.cfg.save_config()
-        except Exception as e:
-            logger.warning(f"[NCM] 保存 Cookie 配置失败: {e}")
+        if self._persist_config:
+            try:
+                self.parser_cfg.cookies = cookie
+                self.cfg.save_config()
+            except Exception as e:
+                logger.warning(f"[NCM] 保存 Cookie 配置失败: {e}")
         return cookie
 
     async def login_status(self) -> dict:
@@ -339,6 +351,7 @@ class NCMLogin:
 
 
 __all__ = [
+    "NCMAuthError",
     "NCMLogin",
     "NCM_DOMAIN",
     "QUALITY_LABELS",

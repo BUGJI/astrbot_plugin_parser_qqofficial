@@ -11,6 +11,7 @@ from msgspec import convert
 
 from astrbot.api import logger
 
+from ...accounts import current_account
 from ...config import PluginConfig
 from ...data import ImageContent, MediaContent, Platform, QualityOption, SendGroup
 from ...exception import DownloadException, DurationLimitException
@@ -56,6 +57,19 @@ VIDEO_QUALITY_OPTIONS = tuple(
 )
 VIDEO_QUALITY_LABELS = dict(VIDEO_QUALITY_OPTIONS)
 
+# 这些档位通常需要大会员权益，用于号池优先匹配账号
+VIP_QUALITY_KEYS = frozenset(
+    {
+        "_1080P_PLUS",
+        "_1080P_60",
+        "_4K",
+        "HDR",
+        "DOLBY",
+        "_8K",
+        "AI_REPAIR",
+    }
+)
+
 # 用户偏好允许的档位（与插件配置面板保持一致，含菜单未展示的档位）
 VIDEO_QUALITY_PREFERENCE_VALUES = tuple(
     key
@@ -74,6 +88,13 @@ VIDEO_QUALITY_PREFERENCE_VALUES = tuple(
     )
     if hasattr(VideoQuality, key)
 )
+
+
+def _quality_name(value) -> str:
+    try:
+        return VideoQuality(int(value)).name
+    except Exception:
+        return str(value)
 
 
 def _is_pcdn_url(url: str) -> bool:
@@ -148,6 +169,38 @@ class BilibiliParser(BaseParser):
             for c in (self.mycfg.video_codec_list or ["AVC"])
         ]
         self.login = BilibiliLogin(config)
+
+    def required_capabilities(self) -> dict[str, bool] | None:
+        guard = getattr(self.cfg.account_pool, "quality_guard", None)
+        if guard is not None and not bool(guard):
+            return {"logged_in": True}
+        request = get_quality_request("video")
+        key = request.key if request else getattr(self.video_quality, "name", "")
+        if key in VIP_QUALITY_KEYS:
+            return {"logged_in": True, "vip": True}
+        return {"logged_in": True}
+
+    def _account_headers(self) -> dict[str, str]:
+        """按当前号池租约构造请求头，避免并发解析串号。"""
+        headers = dict(self.headers)
+        lease = current_account()
+        if lease is None:
+            return headers
+        cookie = lease.cookie_header
+        if cookie:
+            headers["cookie"] = cookie
+        else:
+            headers.pop("cookie", None)
+        return headers
+
+    async def _get_credential(self):
+        lease = current_account()
+        if lease is not None:
+            credential = self.login.credential_from_secret(lease.account.secret)
+            if credential is None:
+                raise ValueError("B站账号缺少 SESSDATA")
+            return credential
+        return await self.login.credential
 
     @handle("b23.tv", r"b23\.tv/[A-Za-z\d\._?%&+\-=/#]+")
     @handle("bili2233", r"bili2233\.cn/[A-Za-z\d\._?%&+\-=/#]+")
@@ -244,7 +297,8 @@ class BilibiliParser(BaseParser):
 
         from .video import AIConclusion, VideoInfo
 
-        video = await self._get_video(bvid=bvid, avid=avid)
+        credential = await self._get_credential()
+        video = await self._get_video(bvid=bvid, avid=avid, credential=credential)
         # 转换为 msgspec struct
         video_info = convert(await video.get_info(), VideoInfo)
         # 获取简介
@@ -256,7 +310,7 @@ class BilibiliParser(BaseParser):
 
         # 获取 AI 总结（默认提示）
         ai_summary = ""
-        if self.login._credential:
+        if credential is not None:
             try:
                 cid = await video.get_cid(page_info.index)
                 ai_conclusion = await video.get_ai_conclusion(cid)
@@ -276,6 +330,9 @@ class BilibiliParser(BaseParser):
                 selected_quality = candidate
             elif request.strict:
                 raise ParseException(f"不支持的B站画质：{request.key}")
+
+        # 号池模式下使用当前账号的请求头快照，避免下载任务在租约释放后串号
+        account_headers = self._account_headers()
 
         # 视频下载 task
         async def download_video():
@@ -299,14 +356,14 @@ class BilibiliParser(BaseParser):
                     v_url,
                     a_url,
                     output_path=output_path,
-                    headers=self.headers,
+                    headers=account_headers,
                     proxy=self.proxy,
                 )
             else:
                 return await self.downloader.streamd(
                     v_url,
                     file_name=output_path.name,
-                    headers=self.headers,
+                    headers=account_headers,
                     proxy=self.proxy,
                 )
 
@@ -345,7 +402,7 @@ class BilibiliParser(BaseParser):
 
         from .dynamic import DynamicData
 
-        dynamic_ = Dynamic(dynamic_id, await self.login.credential)
+        dynamic_ = Dynamic(dynamic_id, await self._get_credential())
 
         dynamic_info = convert(await dynamic_.get_info(), DynamicData).item
         author = self.create_author(dynamic_info.name, dynamic_info.avatar)
@@ -372,7 +429,7 @@ class BilibiliParser(BaseParser):
         Args:
             opus_id (int): 图文动态 id
         """
-        opus = Opus(opus_id, await self.login.credential)
+        opus = Opus(opus_id, await self._get_credential())
         return await self._parse_opus_obj(opus)
 
     async def parse_read_with_opus(self, read_id: int):
@@ -442,7 +499,7 @@ class BilibiliParser(BaseParser):
 
         from .live import RoomData
 
-        room = LiveRoom(room_display_id=room_id, credential=await self.login.credential)
+        room = LiveRoom(room_display_id=room_id, credential=await self._get_credential())
         info_dict = await room.get_room_info()
 
         room_data = convert(info_dict, RoomData)
@@ -504,7 +561,11 @@ class BilibiliParser(BaseParser):
         )
 
     async def _get_video(
-        self, *, bvid: str | None = None, avid: int | None = None
+        self,
+        *,
+        bvid: str | None = None,
+        avid: int | None = None,
+        credential=None,
     ) -> Video:
         """解析视频信息
 
@@ -512,10 +573,12 @@ class BilibiliParser(BaseParser):
             bvid (str | None): bvid
             avid (int | None): avid
         """
+        if credential is None:
+            credential = await self._get_credential()
         if avid:
-            return Video(aid=avid, credential=await self.login.credential)
+            return Video(aid=avid, credential=credential)
         elif bvid:
-            return Video(bvid=bvid, credential=await self.login.credential)
+            return Video(bvid=bvid, credential=credential)
         else:
             raise ParseException("avid 和 bvid 至少指定一项")
 
@@ -528,7 +591,7 @@ class BilibiliParser(BaseParser):
             try:
                 async with self.session.get(
                     url,
-                    headers={**self.headers, "Range": "bytes=0-0"},
+                    headers={**self._account_headers(), "Range": "bytes=0-0"},
                     proxy=self.proxy,
                     timeout=ClientTimeout(total=self.cfg.common_timeout),
                 ) as response:
@@ -597,6 +660,18 @@ class BilibiliParser(BaseParser):
         if not streams:
             raise DownloadException("未找到可下载的视频流（可能是所选编码无对应流）")
         video_stream = streams[0]
+        requested_quality = quality or self.video_quality
+        actual_quality = getattr(video_stream, "quality", None)
+        if actual_quality is not None:
+            try:
+                if int(actual_quality) < int(requested_quality.value):
+                    lease = current_account()
+                    if lease is not None:
+                        lease.report_quality_mismatch(
+                            requested_quality.name, _quality_name(actual_quality)
+                        )
+            except (TypeError, ValueError):
+                pass
         filter_pcdn = bool(getattr(self.mycfg, "block_pcdn", False))
         audio_stream = streams[1] if len(streams) > 1 else None
         audio_entries = list(dash_data.get("audio") or [])
